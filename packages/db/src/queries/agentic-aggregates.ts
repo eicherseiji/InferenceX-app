@@ -29,8 +29,11 @@ import type { DbClient } from '../connection.js';
  * script recomputes any row whose stored `aggregate_stats.version` is older.
  * Lives here (rather than in compute-aggregate-stats.ts) to avoid a circular
  * import: the compute helper depends on the percentile utilities below.
+ *
+ * v2: aggregate vllm gauges/counters across all engine series (was reading
+ * only series[0], which under-counted by Nx on multi-engine DP/PP deployments).
  */
-export const STATS_VERSION = 1;
+export const STATS_VERSION = 2;
 
 export interface MetricPercentiles {
   mean: number;
@@ -155,9 +158,46 @@ interface MetricsJson {
 }
 
 /**
+ * Aggregate a per-timeslice field across all series of a metric, indexed by
+ * the timeslice's `start_ns`. vllm reports one series per engine on
+ * multi-engine DP/PP deployments, so we sum (or average) across engines to
+ * get the cluster-wide value at each timeslice.
+ *
+ * `field` selects which numeric field on a timeslice to read (`avg` for
+ * gauges, `rate` for counter deltas). `combine` controls cross-engine math:
+ * 'sum' for running/waiting/throughput counters where the cluster total is
+ * the sum; 'avg' for KV cache utilization, which is bounded [0, 1] per
+ * engine and should be averaged across engines for the cluster view.
+ */
+function aggregateSeriesByStart(
+  metricSeries: readonly Series[] | undefined,
+  field: 'avg' | 'rate',
+  combine: 'sum' | 'avg',
+): Map<number, number> {
+  const sums = new Map<number, number>();
+  const counts = new Map<number, number>();
+  for (const s of metricSeries ?? []) {
+    for (const ts of s.timeslices ?? []) {
+      if (typeof ts.start_ns !== 'number') continue;
+      const v = ts[field];
+      if (typeof v !== 'number' || !Number.isFinite(v)) continue;
+      sums.set(ts.start_ns, (sums.get(ts.start_ns) ?? 0) + v);
+      counts.set(ts.start_ns, (counts.get(ts.start_ns) ?? 0) + 1);
+    }
+  }
+  if (combine === 'sum') return sums;
+  const out = new Map<number, number>();
+  for (const [t, s] of sums) out.set(t, s / (counts.get(t) ?? 1));
+  return out;
+}
+
+/**
  * Parse the server_metrics_json → time-series arrays for KV cache util and
  * prefix cache hit rate (per-interval, computed from the prometheus
  * counters the same way trace-server-metrics does it).
+ *
+ * Aggregates across all engine series so multi-engine DP/PP deployments are
+ * counted correctly (previously we only read engine 0).
  */
 export function extractServerMetricSamples(json: string): {
   kvCacheUtil: number[];
@@ -165,40 +205,26 @@ export function extractServerMetricSamples(json: string): {
 } {
   const parsed = JSON.parse(json) as MetricsJson;
   const metrics = parsed.metrics ?? {};
-  const firstSeries = (name: string): Series | undefined => {
-    const s = metrics[name]?.series;
-    return s && s.length > 0 ? s[0] : undefined;
-  };
 
-  // KV cache util — gauge in [0, 1].
-  const kvSeries =
-    firstSeries('vllm:kv_cache_usage_perc') ?? firstSeries('vllm:gpu_cache_usage_perc');
-  const kvCacheUtil: number[] = [];
-  for (const ts of kvSeries?.timeslices ?? []) {
-    if (typeof ts.avg === 'number') kvCacheUtil.push(ts.avg);
-  }
+  // KV cache util — per-engine gauge in [0, 1]. Average across engines so the
+  // value stays a percentage; summing would give meaningless 0..N.
+  const kvSeriesAll =
+    metrics['vllm:kv_cache_usage_perc']?.series ?? metrics['vllm:gpu_cache_usage_perc']?.series;
+  const kvCacheUtil = [...aggregateSeriesByStart(kvSeriesAll, 'avg', 'avg').values()];
 
-  // Prefix cache hit rate per interval = hits.rate / queries.rate.
-  // Matches the derivation in queries/trace-server-metrics.ts.
-  // Metric names: vllm exposes these as `vllm:prefix_cache_*` (no `gpu_`
-  // prefix); falls back to the `gpu_`-prefixed names in case a future
-  // vllm version renames them.
+  // Prefix cache hit rate per interval = Σhits.rate / Σqueries.rate across
+  // all engines. Sum first, then divide.
+  const hitsAll =
+    metrics['vllm:prefix_cache_hits']?.series ?? metrics['vllm:gpu_prefix_cache_hits']?.series;
+  const queriesAll =
+    metrics['vllm:prefix_cache_queries']?.series ??
+    metrics['vllm:gpu_prefix_cache_queries']?.series;
+  const hitsByT = aggregateSeriesByStart(hitsAll, 'rate', 'sum');
+  const qByT = aggregateSeriesByStart(queriesAll, 'rate', 'sum');
   const prefixCacheHitRate: number[] = [];
-  const hitsSeries =
-    firstSeries('vllm:prefix_cache_hits') ?? firstSeries('vllm:gpu_prefix_cache_hits');
-  const queriesSeries =
-    firstSeries('vllm:prefix_cache_queries') ?? firstSeries('vllm:gpu_prefix_cache_queries');
-  if (hitsSeries && queriesSeries) {
-    const qByStart = new Map<number, TimeSlice>();
-    for (const q of queriesSeries.timeslices ?? []) {
-      if (typeof q.start_ns === 'number') qByStart.set(q.start_ns, q);
-    }
-    for (const h of hitsSeries.timeslices ?? []) {
-      if (typeof h.start_ns !== 'number' || typeof h.rate !== 'number') continue;
-      const q = qByStart.get(h.start_ns);
-      if (!q || typeof q.rate !== 'number' || q.rate === 0) continue;
-      prefixCacheHitRate.push(h.rate / q.rate);
-    }
+  for (const [t, h] of hitsByT) {
+    const q = qByT.get(t);
+    if (q !== undefined && q > 0) prefixCacheHitRate.push(h / q);
   }
 
   return { kvCacheUtil, prefixCacheHitRate };

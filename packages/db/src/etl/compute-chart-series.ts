@@ -17,8 +17,16 @@ import { parser } from 'stream-json';
 import { pick } from 'stream-json/filters/pick.js';
 import { streamObject } from 'stream-json/streamers/stream-object.js';
 
-/** Bump when the extraction algorithm changes — backfill recomputes anything older. */
-export const CHART_SERIES_VERSION = 1;
+/**
+ * Bump when the extraction algorithm changes — backfill recomputes anything
+ * older.
+ *
+ * v2: aggregate vllm gauges/counters across all engine series (was reading
+ * only series[0], which under-counted by Nx on multi-engine DP/PP
+ * deployments — most visible as a request-queue-depth chart that maxed out
+ * at ~3 when the timeline clearly showed 20+ in-flight).
+ */
+export const CHART_SERIES_VERSION = 2;
 
 export interface TimeSeriesPoint {
   /** Seconds from benchmark start. */
@@ -147,17 +155,44 @@ export async function computeChartSeries(blob: Buffer | null): Promise<ChartSeri
   return buildSeriesFromMetrics(metrics);
 }
 
-/** Pull the first series under a metric key, or undefined. */
-function firstSeries(metrics: MetricsMap, name: string): RawSeries | undefined {
-  const s = metrics[name]?.series;
-  return s && s.length > 0 ? s[0] : undefined;
+/**
+ * Aggregate one timeslice field across all series of a metric, indexed by
+ * `start_ns`. Multi-engine vllm deployments report one series per engine —
+ * the cluster value is the sum (for running/waiting/throughput counters)
+ * or the average (for kv_cache_usage_perc, a per-engine fraction).
+ */
+function aggregateByStart(
+  series: readonly RawSeries[] | undefined,
+  field: 'avg' | 'rate',
+  combine: 'sum' | 'avg',
+): Map<number, number> {
+  const sums = new Map<number, number>();
+  const counts = new Map<number, number>();
+  for (const s of series ?? []) {
+    for (const ts of s.timeslices ?? []) {
+      if (typeof ts.start_ns !== 'number') continue;
+      const v = ts[field];
+      if (typeof v !== 'number' || !Number.isFinite(v)) continue;
+      sums.set(ts.start_ns, (sums.get(ts.start_ns) ?? 0) + v);
+      counts.set(ts.start_ns, (counts.get(ts.start_ns) ?? 0) + 1);
+    }
+  }
+  if (combine === 'sum') return sums;
+  const out = new Map<number, number>();
+  for (const [t, s] of sums) out.set(t, s / (counts.get(t) ?? 1));
+  return out;
+}
+
+/** Stable order: emit one point per unique start_ns, chronologically. */
+function sortedEntries(m: Map<number, number>): [number, number][] {
+  return [...m.entries()].toSorted((a, b) => a[0] - b[0]);
 }
 
 function buildSeriesFromMetrics(metrics: MetricsMap): ChartSeries {
   // Timing reference: smallest start_ns and largest end_ns across every
-  // timeslice we extracted. (Same logic as the original getTraceServerMetrics
-  // — looking at every metric gives the widest possible window even if some
-  // series start late.)
+  // timeslice we extracted. timeslicesCount is the length of any single
+  // series (engines are scraped on the same cadence), so picking the max
+  // length across all series of all metrics is safe.
   let startNs = Number.POSITIVE_INFINITY;
   let endNs = 0;
   let timeslicesCount = 0;
@@ -175,83 +210,70 @@ function buildSeriesFromMetrics(metrics: MetricsMap): ChartSeries {
   if (!Number.isFinite(startNs)) startNs = 0;
   const tOf = (ns: number) => (ns - startNs) / 1e9;
 
-  // KV cache usage (gauge, 0..1)
-  const kvCacheUsage: TimeSeriesPoint[] = [];
+  // KV cache usage (gauge, 0..1) — average across engines so the value
+  // stays a fraction (each engine has its own KV pool).
   const kvSeries =
-    firstSeries(metrics, 'vllm:kv_cache_usage_perc') ??
-    firstSeries(metrics, 'vllm:gpu_cache_usage_perc');
-  for (const ts of kvSeries?.timeslices ?? []) {
-    if (typeof ts.avg === 'number' && typeof ts.start_ns === 'number') {
-      kvCacheUsage.push({ t: tOf(ts.start_ns), value: ts.avg });
-    }
-  }
+    metrics['vllm:kv_cache_usage_perc']?.series ?? metrics['vllm:gpu_cache_usage_perc']?.series;
+  const kvCacheUsage: TimeSeriesPoint[] = sortedEntries(
+    aggregateByStart(kvSeries, 'avg', 'avg'),
+  ).map(([t, v]) => ({ t: tOf(t), value: v }));
 
-  // Prefix cache hit rate per scrape (Δhits / Δqueries from counter rate).
-  const hitsTs = firstSeries(metrics, 'vllm:prefix_cache_hits')?.timeslices ?? [];
-  const qsTs = firstSeries(metrics, 'vllm:prefix_cache_queries')?.timeslices ?? [];
+  // Prefix cache hit rate per scrape: Σhits.rate / Σqueries.rate across
+  // engines, joined on start_ns.
+  const hitsByT = aggregateByStart(metrics['vllm:prefix_cache_hits']?.series, 'rate', 'sum');
+  const qsByT = aggregateByStart(metrics['vllm:prefix_cache_queries']?.series, 'rate', 'sum');
   const prefixCacheHitRate: TimeSeriesPoint[] = [];
-  const minLen = Math.min(hitsTs.length, qsTs.length);
-  for (let i = 0; i < minLen; i++) {
-    const h = hitsTs[i]!;
-    const q = qsTs[i]!;
-    if (
-      typeof q.rate === 'number' &&
-      q.rate > 0 &&
-      typeof h.rate === 'number' &&
-      typeof h.start_ns === 'number'
-    ) {
-      prefixCacheHitRate.push({ t: tOf(h.start_ns), value: h.rate / q.rate });
-    }
+  for (const [t, h] of [...hitsByT.entries()].toSorted((a, b) => a[0] - b[0])) {
+    const q = qsByT.get(t);
+    if (q !== undefined && q > 0) prefixCacheHitRate.push({ t: tOf(t), value: h / q });
   }
 
-  // Queue depth: pair running + waiting by index.
-  const runTs = firstSeries(metrics, 'vllm:num_requests_running')?.timeslices ?? [];
-  const waitTs = firstSeries(metrics, 'vllm:num_requests_waiting')?.timeslices ?? [];
+  // Queue depth: sum running + waiting across engines per timeslice.
+  const runByT = aggregateByStart(metrics['vllm:num_requests_running']?.series, 'avg', 'sum');
+  const waitByT = aggregateByStart(metrics['vllm:num_requests_waiting']?.series, 'avg', 'sum');
   const queueDepth: QueueDepthPoint[] = [];
-  const qlen = Math.min(runTs.length, waitTs.length);
-  for (let i = 0; i < qlen; i++) {
-    const r = runTs[i]!;
-    const w = waitTs[i]!;
-    if (typeof r.start_ns !== 'number') continue;
-    const running = typeof r.avg === 'number' ? r.avg : 0;
-    const waiting = typeof w.avg === 'number' ? w.avg : 0;
-    queueDepth.push({
-      t: tOf(r.start_ns),
-      running,
-      waiting,
-      total: running + waiting,
-    });
+  // Union of timestamps so we surface activity even if one of the gauges
+  // didn't report a sample on a given tick.
+  const allTimes = new Set<number>([...runByT.keys(), ...waitByT.keys()]);
+  for (const t of [...allTimes].toSorted((a, b) => a - b)) {
+    const running = runByT.get(t) ?? 0;
+    const waiting = waitByT.get(t) ?? 0;
+    queueDepth.push({ t: tOf(t), running, waiting, total: running + waiting });
   }
 
-  // Throughput: extract counter `rate` (already per-second from aiperf).
-  const counterRate = (name: string): TimeSeriesPoint[] => {
-    const s = firstSeries(metrics, name);
-    if (!s) return [];
-    const out: TimeSeriesPoint[] = [];
-    for (const ts of s.timeslices ?? []) {
-      if (typeof ts.rate === 'number' && typeof ts.start_ns === 'number') {
-        out.push({ t: tOf(ts.start_ns), value: ts.rate });
-      }
-    }
-    return out;
-  };
+  // Throughput: sum the counter `rate` (already per-second) across engines.
+  const counterRate = (name: string): TimeSeriesPoint[] =>
+    sortedEntries(aggregateByStart(metrics[name]?.series, 'rate', 'sum')).map(([t, v]) => ({
+      t: tOf(t),
+      value: v,
+    }));
   const prefillTps = counterRate('vllm:prompt_tokens');
   const decodeTps = counterRate('vllm:generation_tokens');
 
-  // Per-source prompt tokens — emit one TS array per source label.
-  const promptTokensBySource: Record<string, TimeSeriesPoint[]> = {};
+  // Per-source prompt tokens — sum across engines per source label.
+  const promptBySrcByT = new Map<string, Map<number, number>>();
   for (const series of metrics['vllm:prompt_tokens_by_source']?.series ?? []) {
     const labels = series.labels ?? {};
     const source = labels['source'] ?? labels['reason'] ?? labels['kind'] ?? JSON.stringify(labels);
-    const arr: TimeSeriesPoint[] = [];
+    let byT = promptBySrcByT.get(source);
+    if (!byT) {
+      byT = new Map<number, number>();
+      promptBySrcByT.set(source, byT);
+    }
     for (const ts of series.timeslices ?? []) {
       if (typeof ts.rate === 'number' && typeof ts.start_ns === 'number') {
-        arr.push({ t: tOf(ts.start_ns), value: ts.rate });
+        byT.set(ts.start_ns, (byT.get(ts.start_ns) ?? 0) + ts.rate);
       }
+    }
+  }
+  const promptTokensBySource: Record<string, TimeSeriesPoint[]> = {};
+  for (const [source, byT] of promptBySrcByT) {
+    const arr: TimeSeriesPoint[] = [];
+    for (const [t, v] of [...byT.entries()].toSorted((a, b) => a[0] - b[0])) {
+      if (v > 0) arr.push({ t: tOf(t), value: v });
     }
     if (arr.length > 0) promptTokensBySource[source] = arr;
   }
-
   return {
     version: CHART_SERIES_VERSION,
     startNs,
