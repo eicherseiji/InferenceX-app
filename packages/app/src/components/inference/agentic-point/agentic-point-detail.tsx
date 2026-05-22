@@ -6,6 +6,7 @@ import { useState } from 'react';
 import { ArrowLeft } from 'lucide-react';
 
 import { useAgenticAggregates, type AgenticAggregateMap } from '@/hooks/api/use-agentic-aggregates';
+import { useRequestTimeline } from '@/hooks/api/use-request-timeline';
 import { useTraceHistograms } from '@/hooks/api/use-trace-histograms';
 import {
   useTraceServerMetrics,
@@ -19,6 +20,7 @@ import { SegmentedToggle, type SegmentedToggleOption } from '@/components/ui/seg
 import { AggregateChart, type AggregatePoint, type PercentileKey } from './aggregate-chart';
 import { Distribution } from './distribution';
 import { ExpandableChart } from './expandable-chart';
+import { RequestTimelineView } from './request-timeline';
 import { SiblingNav, chipLabel } from './sibling-nav';
 import {
   StackedAreaChart,
@@ -82,9 +84,10 @@ const CHART_SIZES = {
   expanded: { width: 1300, height: 520 },
 };
 
-type DetailView = 'point' | 'aggregates';
+type DetailView = 'point' | 'timeline' | 'aggregates';
 const VIEW_OPTIONS: SegmentedToggleOption<DetailView>[] = [
   { value: 'point', label: 'Per-point', testId: 'detail-view-point' },
+  { value: 'timeline', label: 'Request timeline', testId: 'detail-view-timeline' },
   { value: 'aggregates', label: 'Aggregates across configs', testId: 'detail-view-aggregates' },
 ];
 
@@ -120,6 +123,8 @@ export function AgenticPointDetail({ id }: Props) {
   // shows how the metric varies across the SKU.
   const siblingIds = siblingsData?.siblings.map((s) => s.id) ?? [];
   const aggregatesQuery = useAgenticAggregates(siblingIds, view === 'aggregates');
+  // Per-request timeline fetched only when the timeline view is active.
+  const timelineQuery = useRequestTimeline(id, view === 'timeline');
 
   return (
     <div className="container mx-auto px-4 lg:px-8 flex flex-col gap-4 py-6">
@@ -176,6 +181,11 @@ export function AgenticPointDetail({ id }: Props) {
             {aggregatesQuery.isLoading ? ' · loading…' : ''}
           </span>
         )}
+        {view === 'timeline' && timelineQuery.data && (
+          <span className="text-xs text-muted-foreground">
+            {timelineQuery.data.requests.length} requests
+          </span>
+        )}
       </div>
 
       {view === 'aggregates' ? (
@@ -184,6 +194,19 @@ export function AgenticPointDetail({ id }: Props) {
           aggregates={aggregatesQuery.data}
           isLoading={aggregatesQuery.isLoading}
         />
+      ) : view === 'timeline' ? (
+        timelineQuery.isLoading ? (
+          <div className="rounded-lg border border-border/40 bg-card/40 p-4 text-sm text-muted-foreground">
+            Loading request timeline…
+          </div>
+        ) : timelineQuery.data ? (
+          <RequestTimelineView data={timelineQuery.data} />
+        ) : (
+          <div className="rounded-lg border border-border/40 bg-card/40 p-4 text-sm text-muted-foreground">
+            No per-request timeline for benchmark point #{id} — the profile_export.jsonl artifact
+            isn&apos;t stored for this row.
+          </div>
+        )
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <ExpandableChart

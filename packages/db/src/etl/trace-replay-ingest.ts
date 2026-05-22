@@ -14,6 +14,7 @@ import type postgres from 'postgres';
 
 import { computeAggregateStats } from './compute-aggregate-stats.js';
 import { computeChartSeries } from './compute-chart-series.js';
+import { computeRequestTimeline } from './compute-request-timeline.js';
 
 type Sql = ReturnType<typeof postgres>;
 
@@ -58,13 +59,14 @@ export async function insertTraceReplay(
   const metricsJsonGz = serverMetricsJson ? gzipSync(serverMetricsJson) : null;
   const metricsJsonSize = serverMetricsJson ? serverMetricsJson.length : null;
 
-  // Pre-compute the aggregate stats + chart-ready time-series so the
-  // detail page / aggregates view doesn't have to re-parse these blobs on
-  // every request. Both helpers tolerate a null blob and fall back to a
-  // streaming parser for oversized server_metrics blobs.
-  const [aggregateStats, chartSeries] = await Promise.all([
+  // Pre-compute aggregate stats + chart-ready time-series + per-request
+  // timeline so the detail page doesn't have to re-parse these blobs on
+  // every request. Each helper tolerates a null blob and falls back to
+  // a streaming parser for oversized server_metrics blobs.
+  const [aggregateStats, chartSeries, requestTimeline] = await Promise.all([
     computeAggregateStats({ profileBlob: profileGz, serverBlob: metricsJsonGz }),
     computeChartSeries(metricsJsonGz),
+    Promise.resolve(computeRequestTimeline(profileGz)),
   ]);
 
   const [{ id: traceReplayId }] = await sql<{ id: number }[]>`
@@ -76,7 +78,8 @@ export async function insertTraceReplay(
       server_metrics_json_gz,
       server_metrics_json_uncompressed_size,
       aggregate_stats,
-      chart_series
+      chart_series,
+      request_timeline
     )
     values (
       ${profileGz},
@@ -86,7 +89,8 @@ export async function insertTraceReplay(
       ${metricsJsonGz},
       ${metricsJsonSize},
       ${sql.json(structuredClone(aggregateStats) as unknown as Parameters<typeof sql.json>[0])},
-      ${chartSeries === null ? null : sql.json(structuredClone(chartSeries) as unknown as Parameters<typeof sql.json>[0])}
+      ${chartSeries === null ? null : sql.json(structuredClone(chartSeries) as unknown as Parameters<typeof sql.json>[0])},
+      ${requestTimeline === null ? null : sql.json(structuredClone(requestTimeline) as unknown as Parameters<typeof sql.json>[0])}
     )
     returning id
   `;
