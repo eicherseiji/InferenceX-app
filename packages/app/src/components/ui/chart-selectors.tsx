@@ -33,7 +33,7 @@ import {
 
 function DeprecatedSectionTitle({ reason }: { reason: string }) {
   return (
-    <span className="flex items-center gap-1">
+    <SelectLabel className="flex items-center gap-1">
       Deprecated
       <TooltipRoot>
         <TooltipTrigger asChild>
@@ -43,7 +43,7 @@ function DeprecatedSectionTitle({ reason }: { reason: string }) {
           <span>{reason}</span>
         </TooltipContent>
       </TooltipRoot>
-    </span>
+    </SelectLabel>
   );
 }
 
@@ -261,6 +261,17 @@ export function ScenarioSelector({
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
+          {/* Agentic first — preferred default scenario when available. */}
+          {agentic.length > 0 && (
+            <SelectGroup>
+              <SelectLabel>Agentic</SelectLabel>
+              {agentic.map((seq) => (
+                <SelectItem key={seq} value={seq}>
+                  {getSequenceLabel(seq as Sequence)}
+                </SelectItem>
+              ))}
+            </SelectGroup>
+          )}
           {fixedSeq.length > 0 && (
             <SelectGroup>
               <SelectLabel>Fixed Sequence Length</SelectLabel>
@@ -281,11 +292,6 @@ export function ScenarioSelector({
               )}
             </SelectGroup>
           )}
-          {agentic.map((seq) => (
-            <SelectItem key={seq} value={seq}>
-              {getSequenceLabel(seq as Sequence)}
-            </SelectItem>
-          ))}
         </SelectContent>
       </Select>
     </div>
