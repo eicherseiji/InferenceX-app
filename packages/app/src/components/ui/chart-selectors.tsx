@@ -31,9 +31,16 @@ import {
   sequenceKind,
 } from '@/lib/data-mappings';
 
+/**
+ * "Deprecated" sub-header used by selectors. Rendered as a span (not
+ * SelectLabel) because some callsites use `MultiSelect`, which wraps
+ * headers in its own div and isn't a SelectGroup. The span carries no
+ * styling of its own — the parent context supplies the muted/small
+ * treatment. ScenarioSelector renders this inside a SelectLabel directly.
+ */
 function DeprecatedSectionTitle({ reason }: { reason: string }) {
   return (
-    <SelectLabel className="flex items-center gap-1">
+    <span className="flex items-center gap-1">
       Deprecated
       <TooltipRoot>
         <TooltipTrigger asChild>
@@ -43,7 +50,7 @@ function DeprecatedSectionTitle({ reason }: { reason: string }) {
           <span>{reason}</span>
         </TooltipContent>
       </TooltipRoot>
-    </SelectLabel>
+    </span>
   );
 }
 
@@ -282,7 +289,9 @@ export function ScenarioSelector({
               ))}
               {fixedGroups.deprecated.length > 0 && (
                 <>
-                  <DeprecatedSectionTitle reason="CI capacity was reallocated to agentic coding and multi-turn chat scenarios." />
+                  <SelectLabel>
+                    <DeprecatedSectionTitle reason="CI capacity was reallocated to agentic coding and multi-turn chat scenarios." />
+                  </SelectLabel>
                   {fixedGroups.deprecated.map((seq) => (
                     <SelectItem key={seq} value={seq}>
                       {getSequenceLabel(seq as Sequence)}
