@@ -71,6 +71,8 @@ export interface TraceServerMetrics {
   prefillTps: TimeSeriesPoint[];
   /** Decode throughput: vllm:generation_tokens rate (tokens/sec) per scrape. */
   decodeTps: TimeSeriesPoint[];
+  /** Tokens served from prefix cache per scrape (vllm:prefix_cache_hits rate). */
+  prefixCacheHitsTps: TimeSeriesPoint[];
 }
 
 interface RawMetaRow extends PointMeta {
@@ -114,6 +116,8 @@ function merge(meta: PointMeta, series: ChartSeries): TraceServerMetrics {
     promptTokensBySource: series.promptTokensBySource,
     prefillTps: series.prefillTps,
     decodeTps: series.decodeTps,
+    // v2 chart_series rows pre-backfill don't have this field — default to []
+    prefixCacheHitsTps: series.prefixCacheHitsTps ?? [],
   };
 }
 

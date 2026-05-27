@@ -384,16 +384,24 @@ export function AgenticPointDetail({ id }: Props) {
           />
 
           <ExpandableChart
-            title="Total input tokens over time"
+            title="Total unique input tokens over time"
             render={(expanded) => {
               const size = expanded ? CHART_SIZES.expanded : CHART_SIZES.inline;
               if (!metrics) return <Skeleton />;
+              // Unique = total prompt tokens vllm received minus the tokens
+              // it served from the prefix cache. The cache-miss portion is
+              // what actually constitutes "new content" the GPU had to
+              // process — equivalent to cumsum of vllm:request_prefill_kv_computed_tokens.
+              const unique = sumSeries(
+                metrics.prefillTps,
+                metrics.prefixCacheHitsTps.map((p) => ({ t: p.t, value: -p.value })),
+              );
               return (
                 <TimeSeriesChart
                   series={[
                     {
-                      name: 'Cumulative input tokens',
-                      data: cumulativeSum(metrics.prefillTps),
+                      name: 'Cumulative unique input tokens',
+                      data: cumulativeSum(unique),
                       color: '#3b82f6',
                       strokeWidth: 2,
                     },

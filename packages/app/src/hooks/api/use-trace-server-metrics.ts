@@ -42,6 +42,8 @@ export interface TraceServerMetrics {
   promptTokensBySource: Record<string, TimeSeriesPoint[]>;
   prefillTps: TimeSeriesPoint[];
   decodeTps: TimeSeriesPoint[];
+  /** Tokens served from prefix cache per scrape (vllm:prefix_cache_hits rate). */
+  prefixCacheHitsTps: TimeSeriesPoint[];
 }
 
 async function fetchTraceServerMetrics(

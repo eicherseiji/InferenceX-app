@@ -25,8 +25,11 @@ import { streamObject } from 'stream-json/streamers/stream-object.js';
  * only series[0], which under-counted by Nx on multi-engine DP/PP
  * deployments — most visible as a request-queue-depth chart that maxed out
  * at ~3 when the timeline clearly showed 20+ in-flight).
+ *
+ * v3: extract `prefixCacheHitsTps` so the detail page can derive cumulative
+ * unique input tokens as cumsum(prefillTps - prefixCacheHitsTps).
  */
-export const CHART_SERIES_VERSION = 2;
+export const CHART_SERIES_VERSION = 3;
 
 export interface TimeSeriesPoint {
   /** Seconds from benchmark start. */
@@ -57,6 +60,13 @@ export interface ChartSeries {
   promptTokensBySource: Record<string, TimeSeriesPoint[]>;
   prefillTps: TimeSeriesPoint[];
   decodeTps: TimeSeriesPoint[];
+  /**
+   * Per-scrape rate (tokens/sec) of vllm:prefix_cache_hits, summed across
+   * engines. Detail page derives "cumulative unique input tokens" as
+   * cumsum(prefillTps - prefixCacheHitsTps) — what the cache actually
+   * saved vs the raw queries that came in.
+   */
+  prefixCacheHitsTps: TimeSeriesPoint[];
 }
 
 // ── Raw blob shapes (subset we read) ────────────────────────────────────
@@ -249,6 +259,9 @@ function buildSeriesFromMetrics(metrics: MetricsMap): ChartSeries {
     }));
   const prefillTps = counterRate('vllm:prompt_tokens');
   const decodeTps = counterRate('vllm:generation_tokens');
+  // Tokens served from prefix cache per scrape. Lets the frontend derive
+  // "cumulative unique input tokens served" = cumsum(prefillTps) − cumsum(hits).
+  const prefixCacheHitsTps = counterRate('vllm:prefix_cache_hits');
 
   // Per-source prompt tokens — sum across engines per source label.
   const promptBySrcByT = new Map<string, Map<number, number>>();
@@ -286,5 +299,6 @@ function buildSeriesFromMetrics(metrics: MetricsMap): ChartSeries {
     promptTokensBySource,
     prefillTps,
     decodeTps,
+    prefixCacheHitsTps,
   };
 }
