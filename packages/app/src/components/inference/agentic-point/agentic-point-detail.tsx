@@ -26,7 +26,7 @@ import {
   StackedAreaChart,
   TimeSeriesChart,
   cumulativeAverage,
-  cumulativeSum,
+  cumulativeDifferenceMonotonic,
   rollingAverage,
   sumSeries,
 } from './time-series-chart';
@@ -388,20 +388,21 @@ export function AgenticPointDetail({ id }: Props) {
             render={(expanded) => {
               const size = expanded ? CHART_SIZES.expanded : CHART_SIZES.inline;
               if (!metrics) return <Skeleton />;
-              // Unique = total prompt tokens vllm received minus the tokens
-              // it served from the prefix cache. The cache-miss portion is
-              // what actually constitutes "new content" the GPU had to
-              // process — equivalent to cumsum of vllm:request_prefill_kv_computed_tokens.
-              const unique = sumSeries(
-                metrics.prefillTps,
-                metrics.prefixCacheHitsTps.map((p) => ({ t: p.t, value: -p.value })),
-              );
+              // Unique = total prompt tokens received minus tokens served
+              // from the prefix cache. Equivalent to cumsum of
+              // vllm:request_prefill_kv_computed_tokens. We compute it as
+              // monotonic-non-decreasing cumulative-diff so per-scrape
+              // timing skew between the prompt_tokens and prefix_cache_hits
+              // counters can't make the line dip negative.
               return (
                 <TimeSeriesChart
                   series={[
                     {
                       name: 'Cumulative unique input tokens',
-                      data: cumulativeSum(unique),
+                      data: cumulativeDifferenceMonotonic(
+                        metrics.prefillTps,
+                        metrics.prefixCacheHitsTps,
+                      ),
                       color: '#3b82f6',
                       strokeWidth: 2,
                     },
