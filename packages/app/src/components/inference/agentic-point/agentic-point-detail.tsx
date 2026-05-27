@@ -27,8 +27,10 @@ import {
   TimeSeriesChart,
   cumulativeAverage,
   cumulativeDifferenceMonotonic,
+  inflightUniqueTokens,
   rollingAverage,
   sumSeries,
+  timeRollingAverage,
 } from './time-series-chart';
 
 interface Props {
@@ -124,8 +126,10 @@ export function AgenticPointDetail({ id }: Props) {
   // shows how the metric varies across the SKU.
   const siblingIds = siblingsData?.siblings.map((s) => s.id) ?? [];
   const aggregatesQuery = useAgenticAggregates(siblingIds, view === 'aggregates');
-  // Per-request timeline fetched only when the timeline view is active.
-  const timelineQuery = useRequestTimeline(id, view === 'timeline');
+  // Per-request timeline used by both the timeline view AND the per-point
+  // "Unique input tokens in flight" chart, so fetch whenever we're on
+  // either view.
+  const timelineQuery = useRequestTimeline(id, view === 'timeline' || view === 'point');
 
   return (
     <div className="container mx-auto px-4 lg:px-8 flex flex-col gap-4 py-6">
@@ -408,6 +412,41 @@ export function AgenticPointDetail({ id }: Props) {
                     },
                   ]}
                   durationS={metrics.durationS}
+                  yAxisLabel="Tokens"
+                  {...size}
+                />
+              );
+            }}
+          />
+
+          <ExpandableChart
+            title="Unique input tokens in flight"
+            render={(expanded) => {
+              const size = expanded ? CHART_SIZES.expanded : CHART_SIZES.inline;
+              if (!timelineQuery.data) {
+                return timelineQuery.isLoading ? <Skeleton /> : <Empty />;
+              }
+              // Step function: at each request start/end, sum the ISLs of
+              // currently-active requests across distinct cids. Within one
+              // cid turns are sequential so each cid contributes at most
+              // one in-flight ISL; across cids we treat content as
+              // independent (cross-conv prefix sharing adds <1pp in
+              // practice). Smooth with a 30s time-weighted rolling average
+              // so brief turn-handoff dips don't dominate the chart.
+              const raw = inflightUniqueTokens(timelineQuery.data.requests);
+              const smoothed = timeRollingAverage(raw, 30);
+              return (
+                <TimeSeriesChart
+                  series={[
+                    {
+                      name: 'In flight (avg 30s)',
+                      data: smoothed,
+                      rawData: raw,
+                      color: '#a855f7',
+                      strokeWidth: 2,
+                    },
+                  ]}
+                  durationS={timelineQuery.data.durationS}
                   yAxisLabel="Tokens"
                   {...size}
                 />
