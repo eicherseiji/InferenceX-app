@@ -53,44 +53,84 @@ const PHASE_COLORS: Record<string, string> = {
   unknown: '#64748b',
 };
 
+/**
+ * Row kinds:
+ *   parent           — top-level conversation (depth 0)
+ *   worker           — worker swimlane (depth 0, worker mode)
+ *   subagent         — a subagent invocation (depth 1). Either a single
+ *                      stream (renders its own bars), or a multi-stream
+ *                      container whose bars are the union of its streams
+ *                      when collapsed.
+ *   stream           — one :sN stream of a multi-stream subagent (depth 2).
+ *                      Hidden by default; toggled in via the parent's chevron.
+ */
+type RowKind = 'parent' | 'worker' | 'subagent' | 'stream';
+
 interface Row {
   key: string;
   label: string;
   color: string;
   requests: RequestRecord[];
-  /** 0 = top-level conversation/worker, 1+ = sub-agent under its parent. */
   depth: number;
-  /** True if this row is a sub-agent ("Subagent N of parent X"). */
-  isSubagent: boolean;
+  kind: RowKind;
+  /** Number of streams under this subagent (>=1). Only set for subagent rows. */
+  streamCount?: number;
+  /** For stream rows: the parent subagent's row key (drives expand/collapse). */
+  parentRowKey?: string;
 }
 
 /**
  * Conversation ids for subagent calls look like
- *   <parent_cid>::sa:subagent_<N>_<hash>
- * Split into the parent cid and a sub-agent label (or the whole thing if
- * this is a top-level conversation).
+ *   <parent_cid>::sa:<agent_id>[:s<stream_idx>]
+ * The optional `:s<N>` suffix is set when the harness fans a single
+ * subagent into multiple parallel "streams" (interval-graph
+ * decomposition in weka_trace._pack_into_streams). We split it off so
+ * we can group all streams of one subagent under a single header row.
  */
-function splitCid(cid: string): { parent: string; subagent: string | null } {
+function splitCid(cid: string): {
+  parent: string;
+  subagentBase: string | null;
+  stream: number | null;
+} {
   const sep = cid.indexOf('::sa:');
-  if (sep === -1) return { parent: cid, subagent: null };
-  return { parent: cid.slice(0, sep), subagent: cid.slice(sep + 5) };
+  if (sep === -1) return { parent: cid, subagentBase: null, stream: null };
+  const parent = cid.slice(0, sep);
+  const raw = cid.slice(sep + 5);
+  const m = /^(.*):s(\d+)$/.exec(raw);
+  if (m) return { parent, subagentBase: m[1]!, stream: Number(m[2]) };
+  return { parent, subagentBase: raw, stream: null };
 }
 
-/** Group requests into rows; in conversation mode subagents nest under parents. */
-function buildRows(requests: RequestRecord[], mode: RowMode): Row[] {
-  const groups = new Map<string, RequestRecord[]>();
-  for (const r of requests) {
-    const key = mode === 'conversation' ? r.cid : r.wid;
-    let list = groups.get(key);
-    if (!list) {
-      list = [];
-      groups.set(key, list);
-    }
-    list.push(r);
-  }
-
+/**
+ * Group requests into rows. In conversation mode, output order is:
+ *   parent_conv
+ *     subagent_001                  (collapsed by default, container)
+ *       :s0                         (hidden unless expanded)
+ *       :s1
+ *     subagent_002
+ *     ...
+ *
+ * `expandedSubagents` controls which subagent containers reveal their
+ * stream children. Bars on a collapsed subagent are the UNION of all its
+ * streams' requests — overlapping bars visually communicate the
+ * stream-level parallelism without expanding.
+ */
+function buildRows(
+  requests: RequestRecord[],
+  mode: RowMode,
+  expandedSubagents: ReadonlySet<string>,
+): Row[] {
   if (mode !== 'conversation') {
     // Worker mode: flat rows, sorted by first activity.
+    const groups = new Map<string, RequestRecord[]>();
+    for (const r of requests) {
+      let list = groups.get(r.wid);
+      if (!list) {
+        list = [];
+        groups.set(r.wid, list);
+      }
+      list.push(r);
+    }
     const rows: Row[] = [];
     let i = 0;
     for (const [key, list] of groups) {
@@ -101,7 +141,7 @@ function buildRows(requests: RequestRecord[], mode: RowMode): Row[] {
         color: ROW_COLORS[i % ROW_COLORS.length]!,
         requests: list,
         depth: 0,
-        isSubagent: false,
+        kind: 'worker',
       });
       i++;
     }
@@ -109,36 +149,40 @@ function buildRows(requests: RequestRecord[], mode: RowMode): Row[] {
     return rows;
   }
 
-  // Conversation mode: build a parent → [subagents] tree so each parent
-  // group renders as one parent row followed by its sub-agent rows. Color
-  // is shared inside a tree so the visual grouping reads.
+  // Conversation mode — tree: parent → subagent → stream.
   interface Tree {
     parentCid: string;
-    parentRow: { key: string; requests: RequestRecord[] } | null;
-    subagents: Map<string, RequestRecord[]>; // subagent label → requests
+    parentReqs: RequestRecord[];
+    // subagentBase → (streamIndex|null → requests)
+    subagents: Map<string, Map<number | null, RequestRecord[]>>;
     firstStart: number;
   }
   const trees = new Map<string, Tree>();
-  for (const [cid, list] of groups) {
-    list.sort((a, b) => a.start - b.start);
-    const { parent, subagent } = splitCid(cid);
+  for (const r of requests) {
+    const { parent, subagentBase, stream } = splitCid(r.cid);
     let tree = trees.get(parent);
     if (!tree) {
       tree = {
         parentCid: parent,
-        parentRow: null,
+        parentReqs: [],
         subagents: new Map(),
         firstStart: Number.POSITIVE_INFINITY,
       };
       trees.set(parent, tree);
     }
-    if (subagent === null) {
-      tree.parentRow = { key: cid, requests: list };
+    if (subagentBase === null) {
+      tree.parentReqs.push(r);
     } else {
-      tree.subagents.set(subagent, list);
+      let saMap = tree.subagents.get(subagentBase);
+      if (!saMap) {
+        saMap = new Map();
+        tree.subagents.set(subagentBase, saMap);
+      }
+      const list = saMap.get(stream);
+      if (list) list.push(r);
+      else saMap.set(stream, [r]);
     }
-    const earliest = list[0]!.start;
-    if (earliest < tree.firstStart) tree.firstStart = earliest;
+    if (r.start < tree.firstStart) tree.firstStart = r.start;
   }
 
   const sortedTrees = [...trees.values()].toSorted((a, b) => a.firstStart - b.firstStart);
@@ -147,39 +191,66 @@ function buildRows(requests: RequestRecord[], mode: RowMode): Row[] {
   for (const tree of sortedTrees) {
     const color = ROW_COLORS[colorIdx % ROW_COLORS.length]!;
     colorIdx++;
-    if (tree.parentRow) {
+    // Parent row (use a placeholder key if the parent itself wasn't replayed).
+    tree.parentReqs.sort((a, b) => a.start - b.start);
+    rows.push({
+      key: tree.parentReqs.length > 0 ? tree.parentCid : `__parent_${tree.parentCid}`,
+      label: tree.parentCid,
+      color,
+      requests: tree.parentReqs,
+      depth: 0,
+      kind: 'parent',
+    });
+
+    // One subagent row per base (which may contain N streams).
+    const subagentEntries = [...tree.subagents.entries()].toSorted((a, b) => {
+      const aStart = Math.min(
+        ...[...a[1].values()].map((reqs) => reqs[0]?.start ?? Number.POSITIVE_INFINITY),
+      );
+      const bStart = Math.min(
+        ...[...b[1].values()].map((reqs) => reqs[0]?.start ?? Number.POSITIVE_INFINITY),
+      );
+      return aStart - bStart;
+    });
+    for (const [saBase, streams] of subagentEntries) {
+      const subagentKey = `${tree.parentCid}::sa:${saBase}`;
+      // Union of all stream requests for collapsed-view bars.
+      const allReqs: RequestRecord[] = [];
+      for (const reqs of streams.values()) allReqs.push(...reqs);
+      allReqs.sort((a, b) => a.start - b.start);
+      const streamCount = streams.size;
       rows.push({
-        key: tree.parentRow.key,
-        label: shortenCid(tree.parentCid),
+        key: subagentKey,
+        label: `↳ ${formatSubagentLabel(saBase)}`,
         color,
-        requests: tree.parentRow.requests,
-        depth: 0,
-        isSubagent: false,
-      });
-    } else {
-      // Pseudo-parent header so orphan subagents still render under
-      // something they belong to.
-      rows.push({
-        key: `__parent_${tree.parentCid}`,
-        label: shortenCid(tree.parentCid),
-        color,
-        requests: [],
-        depth: 0,
-        isSubagent: false,
-      });
-    }
-    const subagentEntries = [...tree.subagents.entries()].toSorted(
-      (a, b) => a[1][0]!.start - b[1][0]!.start,
-    );
-    for (const [saLabel, list] of subagentEntries) {
-      rows.push({
-        key: `${tree.parentCid}::${saLabel}`,
-        label: `↳ ${formatSubagentLabel(saLabel)}`,
-        color,
-        requests: list,
+        requests: allReqs,
         depth: 1,
-        isSubagent: true,
+        kind: 'subagent',
+        streamCount,
       });
+
+      // Stream children only when expanded AND there's more than one
+      // stream (a single-stream subagent has nothing extra to show).
+      if (streamCount > 1 && expandedSubagents.has(subagentKey)) {
+        const streamEntries = [...streams.entries()].toSorted((a, b) => {
+          // Sort by stream index (null first as the "default" stream)
+          const ai = a[0] ?? -1;
+          const bi = b[0] ?? -1;
+          return ai - bi;
+        });
+        for (const [streamIdx, reqs] of streamEntries) {
+          reqs.sort((a, b) => a.start - b.start);
+          rows.push({
+            key: `${subagentKey}:s${streamIdx ?? '∅'}`,
+            label: `stream ${streamIdx ?? '∅'}`,
+            color,
+            requests: reqs,
+            depth: 2,
+            kind: 'stream',
+            parentRowKey: subagentKey,
+          });
+        }
+      }
     }
   }
   return rows;
@@ -190,11 +261,6 @@ function formatSubagentLabel(raw: string): string {
   const m = /^subagent_(\d+)_([0-9a-f]+)$/i.exec(raw);
   if (!m) return raw;
   return `subagent ${m[1]} · ${m[2]!.slice(0, 4)}`;
-}
-
-function shortenCid(cid: string): string {
-  if (cid.length <= 12) return cid;
-  return `${cid.slice(0, 8)}…${cid.slice(-4)}`;
 }
 
 function shortenWid(wid: string): string {
@@ -314,6 +380,17 @@ export function RequestTimelineView({ data }: { data: RequestTimeline }) {
   const [rowMode, setRowMode] = useState<RowMode>('conversation');
   const [phaseFilter, setPhaseFilter] = useState<PhaseFilter>('profiling');
   const [tooltip, setTooltip] = useState<TooltipData | null>(null);
+  // Which multi-stream subagents currently have their per-stream rows
+  // expanded. Key is the subagent row's `key` (parent_cid::sa:agent_id).
+  const [expandedSubagents, setExpandedSubagents] = useState<ReadonlySet<string>>(() => new Set());
+  const toggleSubagent = useCallback((key: string) => {
+    setExpandedSubagents((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }, []);
   const dragRef = useRef<{ startX: number; vs: number; ve: number } | null>(null);
 
   // Apply phase filter, then group into rows.
@@ -322,7 +399,10 @@ export function RequestTimelineView({ data }: { data: RequestTimeline }) {
       phaseFilter === 'all' ? data.requests : data.requests.filter((r) => r.phase === 'profiling'),
     [data.requests, phaseFilter],
   );
-  const rows = useMemo(() => buildRows(filtered, rowMode), [filtered, rowMode]);
+  const rows = useMemo(
+    () => buildRows(filtered, rowMode, expandedSubagents),
+    [filtered, rowMode, expandedSubagents],
+  );
 
   // Pre-sort the timestamp columns so the cursor-time stats popover can
   // count "running / waiting at time t" in O(log n). With a few hundred
@@ -359,7 +439,10 @@ export function RequestTimelineView({ data }: { data: RequestTimeline }) {
   const isZoomed = viewEnd !== null;
 
   // Layout
-  const LABEL_WIDTH = 160;
+  // Wide enough for a full 36-char conversation id at 10px font, plus the
+  // indent + color stripe + count badge. Subagent rows inherit the same
+  // width but truncate the longer "↳ subagent N · hash" tail with ellipsis.
+  const LABEL_WIDTH = 360;
   const ROW_HEIGHT = 22;
   const ROW_GAP = 3;
   const HEADER_HEIGHT = 24;
@@ -537,33 +620,58 @@ export function RequestTimelineView({ data }: { data: RequestTimeline }) {
                 {rowMode === 'conversation' ? 'Conversation' : 'Worker'}
               </span>
             </div>
-            {rows.map((row) => (
-              <div
-                key={row.key}
-                className="flex items-center gap-1.5 overflow-hidden pr-2"
-                style={{
-                  height: ROW_HEIGHT + ROW_GAP,
-                  paddingLeft: 8 + row.depth * 12,
-                }}
-              >
-                <span
-                  className="inline-block w-1 h-3 rounded-sm flex-shrink-0"
+            {rows.map((row) => {
+              const isSubagentRow = row.kind === 'subagent';
+              const isStreamRow = row.kind === 'stream';
+              const isExpandable = isSubagentRow && (row.streamCount ?? 1) > 1;
+              const isExpanded = isExpandable && expandedSubagents.has(row.key);
+              return (
+                <div
+                  key={row.key}
+                  className="flex items-center gap-1 overflow-hidden pr-2"
                   style={{
-                    backgroundColor: row.color,
-                    opacity: row.isSubagent ? 0.55 : 1,
+                    height: ROW_HEIGHT + ROW_GAP,
+                    paddingLeft: 4 + row.depth * 10,
                   }}
-                />
-                <span
-                  className="text-[10px] font-mono truncate"
-                  style={{ color: row.color, opacity: row.isSubagent ? 0.85 : 1 }}
                 >
-                  {row.label}
-                </span>
-                <span className="text-[9px] font-mono text-muted-foreground ml-auto shrink-0">
-                  {row.requests.length > 0 ? row.requests.length : '—'}
-                </span>
-              </div>
-            ))}
+                  {isExpandable ? (
+                    <button
+                      type="button"
+                      onClick={() => toggleSubagent(row.key)}
+                      className="size-3.5 flex items-center justify-center text-muted-foreground hover:text-foreground shrink-0"
+                      aria-label={isExpanded ? 'Collapse streams' : 'Expand streams'}
+                      title={isExpanded ? 'Collapse streams' : 'Expand streams'}
+                    >
+                      <span className="text-[10px] leading-none">{isExpanded ? '▾' : '▸'}</span>
+                    </button>
+                  ) : (
+                    <span className="size-3.5 shrink-0" />
+                  )}
+                  <span
+                    className="inline-block w-1 h-3 rounded-sm flex-shrink-0"
+                    style={{
+                      backgroundColor: row.color,
+                      opacity: isStreamRow ? 0.4 : isSubagentRow ? 0.55 : 1,
+                    }}
+                  />
+                  <span
+                    className="text-[10px] font-mono truncate"
+                    style={{
+                      color: row.color,
+                      opacity: isStreamRow ? 0.7 : isSubagentRow ? 0.85 : 1,
+                    }}
+                  >
+                    {row.label}
+                    {isExpandable && (
+                      <span className="text-muted-foreground ml-1">×{row.streamCount}</span>
+                    )}
+                  </span>
+                  <span className="text-[9px] font-mono text-muted-foreground ml-auto shrink-0">
+                    {row.requests.length > 0 ? row.requests.length : '—'}
+                  </span>
+                </div>
+              );
+            })}
           </div>
 
           {/* Scrollable SVG */}
@@ -636,6 +744,16 @@ export function RequestTimelineView({ data }: { data: RequestTimeline }) {
               {rows.map((row, rowIdx) => {
                 const yTop = HEADER_HEIGHT + rowIdx * (ROW_HEIGHT + ROW_GAP) + 2;
                 const barH = ROW_HEIGHT - 4;
+                // For multi-stream subagent containers, suppress the union
+                // bars when expanded — the child stream rows draw them
+                // individually instead, so we'd double-draw otherwise.
+                if (
+                  row.kind === 'subagent' &&
+                  (row.streamCount ?? 1) > 1 &&
+                  expandedSubagents.has(row.key)
+                ) {
+                  return null;
+                }
                 return row.requests.map((req) => {
                   const xCredit = xOf(req.credit);
                   const xStart = xOf(req.start);
@@ -663,7 +781,8 @@ export function RequestTimelineView({ data }: { data: RequestTimeline }) {
                           opacity={0.35}
                         />
                       )}
-                      {/* Main bar */}
+                      {/* Main bar — opacity stepped down with depth so
+                          parent > subagent > stream reads visually. */}
                       <rect
                         x={xStart}
                         y={yTop}
@@ -671,7 +790,15 @@ export function RequestTimelineView({ data }: { data: RequestTimeline }) {
                         height={barH}
                         rx={2}
                         fill={row.color}
-                        opacity={req.cancelled ? 0.35 : row.isSubagent ? 0.6 : 0.85}
+                        opacity={
+                          req.cancelled
+                            ? 0.35
+                            : row.kind === 'stream'
+                              ? 0.5
+                              : row.kind === 'subagent'
+                                ? 0.6
+                                : 0.85
+                        }
                       />
                       {/* Phase strip at bottom */}
                       <rect
