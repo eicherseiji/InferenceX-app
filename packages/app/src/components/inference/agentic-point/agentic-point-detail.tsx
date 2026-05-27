@@ -26,6 +26,7 @@ import {
   StackedAreaChart,
   TimeSeriesChart,
   cumulativeAverage,
+  cumulativeSum,
   rollingAverage,
   sumSeries,
 } from './time-series-chart';
@@ -376,6 +377,29 @@ export function AgenticPointDetail({ id }: Props) {
                 <StackedAreaChart
                   sourceSeries={metrics.promptTokensBySource}
                   durationS={metrics.durationS}
+                  {...size}
+                />
+              );
+            }}
+          />
+
+          <ExpandableChart
+            title="Total input tokens over time"
+            render={(expanded) => {
+              const size = expanded ? CHART_SIZES.expanded : CHART_SIZES.inline;
+              if (!metrics) return <Skeleton />;
+              return (
+                <TimeSeriesChart
+                  series={[
+                    {
+                      name: 'Cumulative input tokens',
+                      data: cumulativeSum(metrics.prefillTps),
+                      color: '#3b82f6',
+                      strokeWidth: 2,
+                    },
+                  ]}
+                  durationS={metrics.durationS}
+                  yAxisLabel="Tokens"
                   {...size}
                 />
               );
