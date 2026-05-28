@@ -101,21 +101,43 @@ export async function insertTraceReplay(
     where id = any(${sql.array(unlinked.map((r) => r.id))}::bigint[])
   `;
 
-  // Derive a lifetime GPU cache hit rate from chart_series for any linked
-  // row whose harness JSON didn't set one (SGLang runs don't populate
-  // server_gpu_cache_hit_rate; vLLM runs do). Skip when chart_series has
-  // no usable prefill data — leaves the field null in that case, matching
-  // legacy "no trace_replay" behavior.
+  // Derive lifetime GPU + CPU cache hit rates from chart_series. SGLang
+  // runs don't populate these in the harness JSON; vLLM runs do but only
+  // for GPU. We always recompute to keep the derivation consistent with
+  // what the detail-page charts plot — overwriting any pre-existing value.
+  //
+  // For hicache (CPU offload) rows the chart_series.promptTokensBySource
+  // breakdown has separate "cache hit (HBM)" + "cache hit (CPU offload)"
+  // sources, letting us split GPU vs CPU hit rate. Other rows just have
+  // a single cache-hit source (either "cache hit (HBM)" / "cache hit"
+  // for sglang, or no breakdown for vllm — falls back to prefixCacheHitsTps
+  // sum which equals the single cache source's total).
   if (chartSeries && chartSeries.prefillTps.length > 0) {
     const sumPrompts = chartSeries.prefillTps.reduce((s, p) => s + p.value, 0);
-    const sumHits = chartSeries.prefixCacheHitsTps.reduce((s, p) => s + p.value, 0);
     if (sumPrompts > 0) {
-      const rate = sumHits / sumPrompts;
+      const sumOf = (name: string): number =>
+        (chartSeries.promptTokensBySource[name] ?? []).reduce((s, p) => s + p.value, 0);
+      const cpuHits = sumOf('cache hit (CPU offload)');
+      const hbmFromBreakdown = sumOf('cache hit (HBM)') + sumOf('cache hit');
+      // If the source breakdown has a HBM entry, use it (covers SGLang).
+      // Otherwise fall back to total prefixCacheHitsTps sum (vLLM path).
+      const gpuHits =
+        hbmFromBreakdown > 0
+          ? hbmFromBreakdown
+          : chartSeries.prefixCacheHitsTps.reduce((s, p) => s + p.value, 0);
+      const gpuRate = gpuHits / sumPrompts;
+      const cpuRate = cpuHits > 0 ? cpuHits / sumPrompts : null;
       await sql`
         update benchmark_results
-        set metrics = jsonb_set(metrics, '{server_gpu_cache_hit_rate}', to_jsonb(${rate}::numeric))
+        set metrics = jsonb_set(
+          case when ${cpuRate}::numeric is not null
+            then jsonb_set(metrics, '{server_cpu_cache_hit_rate}', to_jsonb(${cpuRate}::numeric))
+            else metrics
+          end,
+          '{server_gpu_cache_hit_rate}',
+          to_jsonb(${gpuRate}::numeric)
+        )
         where id = any(${sql.array(unlinked.map((r) => r.id))}::bigint[])
-          and (metrics->>'server_gpu_cache_hit_rate') is null
       `;
     }
   }
