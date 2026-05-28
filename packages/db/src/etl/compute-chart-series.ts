@@ -31,8 +31,12 @@ import { streamObject } from 'stream-json/streamers/stream-object.js';
  *
  * v4: extract sglang:* metrics too (fallback chain in each picker), so
  * SGLang runs populate the chart_series the same way vllm runs do.
+ *
+ * v5: map sglang:realtime_tokens (mode={prefill_cache,prefill_compute,decode})
+ * into promptTokensBySource so the cumulative prompt-token-source-breakdown
+ * chart shows useful splits for SGLang runs (filtered to prefill_* modes).
  */
-export const CHART_SERIES_VERSION = 4;
+export const CHART_SERIES_VERSION = 5;
 
 export interface TimeSeriesPoint {
   /** Seconds from benchmark start. */
@@ -115,6 +119,7 @@ const CHART_METRIC_KEYS = new Set([
   'sglang:generation_tokens',
   'sglang:num_running_reqs',
   'sglang:num_queue_reqs',
+  'sglang:realtime_tokens',
 ]);
 
 /**
@@ -303,6 +308,12 @@ function buildSeriesFromMetrics(metrics: MetricsMap): ChartSeries {
   const prefixCacheHitsTps = counterRate('vllm:prefix_cache_hits', 'sglang:cached_tokens');
 
   // Per-source prompt tokens — sum across engines per source label.
+  //   vllm: vllm:prompt_tokens_by_source has one series per source label
+  //         (local_cache_hit, external_cache_hit, miss, ...). Use the
+  //         `source`/`reason`/`kind` label as the breakdown key.
+  //   sglang: sglang:realtime_tokens uses a `mode` label with values
+  //         {prefill_cache, prefill_compute, decode}. Filter to prefill_*
+  //         since decode isn't prompt-token volume.
   const promptBySrcByT = new Map<string, Map<number, number>>();
   for (const series of metrics['vllm:prompt_tokens_by_source']?.series ?? []) {
     const labels = series.labels ?? {};
@@ -315,6 +326,24 @@ function buildSeriesFromMetrics(metrics: MetricsMap): ChartSeries {
     for (const ts of series.timeslices ?? []) {
       if (typeof ts.rate === 'number' && typeof ts.start_ns === 'number') {
         byT.set(ts.start_ns, (byT.get(ts.start_ns) ?? 0) + ts.rate);
+      }
+    }
+  }
+  // SGLang fallback: only consider when the vllm metric wasn't found.
+  if (promptBySrcByT.size === 0) {
+    for (const series of metrics['sglang:realtime_tokens']?.series ?? []) {
+      const labels = series.labels ?? {};
+      const mode = labels['mode'] ?? 'unknown';
+      if (!mode.startsWith('prefill')) continue; // skip 'decode' (output tokens)
+      let byT = promptBySrcByT.get(mode);
+      if (!byT) {
+        byT = new Map<number, number>();
+        promptBySrcByT.set(mode, byT);
+      }
+      for (const ts of series.timeslices ?? []) {
+        if (typeof ts.rate === 'number' && typeof ts.start_ns === 'number') {
+          byT.set(ts.start_ns, (byT.get(ts.start_ns) ?? 0) + ts.rate);
+        }
       }
     }
   }
