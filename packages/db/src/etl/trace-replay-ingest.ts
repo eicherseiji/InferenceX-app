@@ -100,4 +100,23 @@ export async function insertTraceReplay(
     set trace_replay_id = ${traceReplayId}
     where id = any(${sql.array(unlinked.map((r) => r.id))}::bigint[])
   `;
+
+  // Derive a lifetime GPU cache hit rate from chart_series for any linked
+  // row whose harness JSON didn't set one (SGLang runs don't populate
+  // server_gpu_cache_hit_rate; vLLM runs do). Skip when chart_series has
+  // no usable prefill data — leaves the field null in that case, matching
+  // legacy "no trace_replay" behavior.
+  if (chartSeries && chartSeries.prefillTps.length > 0) {
+    const sumPrompts = chartSeries.prefillTps.reduce((s, p) => s + p.value, 0);
+    const sumHits = chartSeries.prefixCacheHitsTps.reduce((s, p) => s + p.value, 0);
+    if (sumPrompts > 0) {
+      const rate = sumHits / sumPrompts;
+      await sql`
+        update benchmark_results
+        set metrics = jsonb_set(metrics, '{server_gpu_cache_hit_rate}', to_jsonb(${rate}::numeric))
+        where id = any(${sql.array(unlinked.map((r) => r.id))}::bigint[])
+          and (metrics->>'server_gpu_cache_hit_rate') is null
+      `;
+    }
+  }
 }
