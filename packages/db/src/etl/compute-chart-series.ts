@@ -28,8 +28,11 @@ import { streamObject } from 'stream-json/streamers/stream-object.js';
  *
  * v3: extract `prefixCacheHitsTps` so the detail page can derive cumulative
  * unique input tokens as cumsum(prefillTps - prefixCacheHitsTps).
+ *
+ * v4: extract sglang:* metrics too (fallback chain in each picker), so
+ * SGLang runs populate the chart_series the same way vllm runs do.
  */
-export const CHART_SERIES_VERSION = 3;
+export const CHART_SERIES_VERSION = 4;
 
 export interface TimeSeriesPoint {
   /** Seconds from benchmark start. */
@@ -89,8 +92,13 @@ interface RawMetric {
 
 type MetricsMap = Record<string, RawMetric>;
 
-/** The set of metric subtrees the chart consumes. */
+/**
+ * The set of metric subtrees the chart consumes. Includes both vllm:* and
+ * sglang:* names so the stream-parse fallback collects whichever framework
+ * the blob was emitted by — `buildSeriesFromMetrics` then picks per metric.
+ */
 const CHART_METRIC_KEYS = new Set([
+  // vLLM
   'vllm:kv_cache_usage_perc',
   'vllm:gpu_cache_usage_perc',
   'vllm:prefix_cache_hits',
@@ -100,6 +108,13 @@ const CHART_METRIC_KEYS = new Set([
   'vllm:prompt_tokens',
   'vllm:generation_tokens',
   'vllm:prompt_tokens_by_source',
+  // SGLang
+  'sglang:token_usage',
+  'sglang:cached_tokens',
+  'sglang:prompt_tokens',
+  'sglang:generation_tokens',
+  'sglang:num_running_reqs',
+  'sglang:num_queue_reqs',
 ]);
 
 /**
@@ -220,18 +235,37 @@ function buildSeriesFromMetrics(metrics: MetricsMap): ChartSeries {
   if (!Number.isFinite(startNs)) startNs = 0;
   const tOf = (ns: number) => (ns - startNs) / 1e9;
 
+  // Pick the first metric name whose series array has any data; fallback
+  // chain lets the same code path serve both vllm:* and sglang:* blobs.
+  const pickSeries = (...names: string[]): readonly RawSeries[] | undefined => {
+    for (const name of names) {
+      const s = metrics[name]?.series;
+      if (s && s.length > 0) return s;
+    }
+    return undefined;
+  };
+
   // KV cache usage (gauge, 0..1) — average across engines so the value
   // stays a fraction (each engine has its own KV pool).
-  const kvSeries =
-    metrics['vllm:kv_cache_usage_perc']?.series ?? metrics['vllm:gpu_cache_usage_perc']?.series;
+  const kvSeries = pickSeries(
+    'vllm:kv_cache_usage_perc',
+    'vllm:gpu_cache_usage_perc',
+    'sglang:token_usage',
+  );
   const kvCacheUsage: TimeSeriesPoint[] = sortedEntries(
     aggregateByStart(kvSeries, 'avg', 'avg'),
   ).map(([t, v]) => ({ t: tOf(t), value: v }));
 
   // Prefix cache hit rate per scrape: Σhits.rate / Σqueries.rate across
-  // engines, joined on start_ns.
-  const hitsByT = aggregateByStart(metrics['vllm:prefix_cache_hits']?.series, 'rate', 'sum');
-  const qsByT = aggregateByStart(metrics['vllm:prefix_cache_queries']?.series, 'rate', 'sum');
+  // engines, joined on start_ns. SGLang names: cached_tokens / prompt_tokens.
+  const hitsSeries = pickSeries('vllm:prefix_cache_hits', 'sglang:cached_tokens');
+  const qsSeries = pickSeries(
+    'vllm:prefix_cache_queries',
+    'vllm:prompt_tokens',
+    'sglang:prompt_tokens',
+  );
+  const hitsByT = aggregateByStart(hitsSeries, 'rate', 'sum');
+  const qsByT = aggregateByStart(qsSeries, 'rate', 'sum');
   const prefixCacheHitRate: TimeSeriesPoint[] = [];
   for (const [t, h] of [...hitsByT.entries()].toSorted((a, b) => a[0] - b[0])) {
     const q = qsByT.get(t);
@@ -239,8 +273,10 @@ function buildSeriesFromMetrics(metrics: MetricsMap): ChartSeries {
   }
 
   // Queue depth: sum running + waiting across engines per timeslice.
-  const runByT = aggregateByStart(metrics['vllm:num_requests_running']?.series, 'avg', 'sum');
-  const waitByT = aggregateByStart(metrics['vllm:num_requests_waiting']?.series, 'avg', 'sum');
+  const runSeries = pickSeries('vllm:num_requests_running', 'sglang:num_running_reqs');
+  const waitSeries = pickSeries('vllm:num_requests_waiting', 'sglang:num_queue_reqs');
+  const runByT = aggregateByStart(runSeries, 'avg', 'sum');
+  const waitByT = aggregateByStart(waitSeries, 'avg', 'sum');
   const queueDepth: QueueDepthPoint[] = [];
   // Union of timestamps so we surface activity even if one of the gauges
   // didn't report a sample on a given tick.
@@ -252,16 +288,19 @@ function buildSeriesFromMetrics(metrics: MetricsMap): ChartSeries {
   }
 
   // Throughput: sum the counter `rate` (already per-second) across engines.
-  const counterRate = (name: string): TimeSeriesPoint[] =>
-    sortedEntries(aggregateByStart(metrics[name]?.series, 'rate', 'sum')).map(([t, v]) => ({
+  // Takes a fallback chain so vllm:* and sglang:* both work.
+  const counterRate = (...names: string[]): TimeSeriesPoint[] => {
+    const s = pickSeries(...names);
+    return sortedEntries(aggregateByStart(s, 'rate', 'sum')).map(([t, v]) => ({
       t: tOf(t),
       value: v,
     }));
-  const prefillTps = counterRate('vllm:prompt_tokens');
-  const decodeTps = counterRate('vllm:generation_tokens');
+  };
+  const prefillTps = counterRate('vllm:prompt_tokens', 'sglang:prompt_tokens');
+  const decodeTps = counterRate('vllm:generation_tokens', 'sglang:generation_tokens');
   // Tokens served from prefix cache per scrape. Lets the frontend derive
   // "cumulative unique input tokens served" = cumsum(prefillTps) − cumsum(hits).
-  const prefixCacheHitsTps = counterRate('vllm:prefix_cache_hits');
+  const prefixCacheHitsTps = counterRate('vllm:prefix_cache_hits', 'sglang:cached_tokens');
 
   // Per-source prompt tokens — sum across engines per source label.
   const promptBySrcByT = new Map<string, Map<number, number>>();

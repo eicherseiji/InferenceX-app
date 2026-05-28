@@ -32,8 +32,12 @@ import type { DbClient } from '../connection.js';
  *
  * v2: aggregate vllm gauges/counters across all engine series (was reading
  * only series[0], which under-counted by Nx on multi-engine DP/PP deployments).
+ *
+ * v3: extract sglang:* metrics too — kv_cache_util + prefix_cache_hit_rate
+ * populate for SGLang runs (qwen3.5/h100, mi355x sglang, etc.) the same way
+ * they do for vllm runs.
  */
-export const STATS_VERSION = 2;
+export const STATS_VERSION = 3;
 
 export interface MetricPercentiles {
   mean: number;
@@ -199,6 +203,18 @@ function aggregateSeriesByStart(
  * Aggregates across all engine series so multi-engine DP/PP deployments are
  * counted correctly (previously we only read engine 0).
  */
+/** First metric whose series array is non-empty; supports vllm/sglang fallback. */
+function pickFirstNonEmpty(
+  metrics: Record<string, MetricMeta>,
+  ...names: string[]
+): Series[] | undefined {
+  for (const name of names) {
+    const s = metrics[name]?.series;
+    if (s && s.length > 0) return s;
+  }
+  return undefined;
+}
+
 export function extractServerMetricSamples(json: string): {
   kvCacheUtil: number[];
   prefixCacheHitRate: number[];
@@ -208,17 +224,29 @@ export function extractServerMetricSamples(json: string): {
 
   // KV cache util — per-engine gauge in [0, 1]. Average across engines so the
   // value stays a percentage; summing would give meaningless 0..N.
-  const kvSeriesAll =
-    metrics['vllm:kv_cache_usage_perc']?.series ?? metrics['vllm:gpu_cache_usage_perc']?.series;
+  const kvSeriesAll = pickFirstNonEmpty(
+    metrics,
+    'vllm:kv_cache_usage_perc',
+    'vllm:gpu_cache_usage_perc',
+    'sglang:token_usage',
+  );
   const kvCacheUtil = [...aggregateSeriesByStart(kvSeriesAll, 'avg', 'avg').values()];
 
   // Prefix cache hit rate per interval = Σhits.rate / Σqueries.rate across
-  // all engines. Sum first, then divide.
-  const hitsAll =
-    metrics['vllm:prefix_cache_hits']?.series ?? metrics['vllm:gpu_prefix_cache_hits']?.series;
-  const queriesAll =
-    metrics['vllm:prefix_cache_queries']?.series ??
-    metrics['vllm:gpu_prefix_cache_queries']?.series;
+  // all engines. Sum first, then divide. SGLang names: cached_tokens / prompt_tokens.
+  const hitsAll = pickFirstNonEmpty(
+    metrics,
+    'vllm:prefix_cache_hits',
+    'vllm:gpu_prefix_cache_hits',
+    'sglang:cached_tokens',
+  );
+  const queriesAll = pickFirstNonEmpty(
+    metrics,
+    'vllm:prefix_cache_queries',
+    'vllm:gpu_prefix_cache_queries',
+    'vllm:prompt_tokens',
+    'sglang:prompt_tokens',
+  );
   const hitsByT = aggregateSeriesByStart(hitsAll, 'rate', 'sum');
   const qByT = aggregateSeriesByStart(queriesAll, 'rate', 'sum');
   const prefixCacheHitRate: number[] = [];
@@ -232,12 +260,18 @@ export function extractServerMetricSamples(json: string): {
 
 /** Metrics our aggregates pipeline cares about. Anything else in the blob is skipped. */
 const TARGET_METRIC_KEYS = new Set([
+  // vLLM
   'vllm:kv_cache_usage_perc',
-  'vllm:gpu_cache_usage_perc', // older fallback name
+  'vllm:gpu_cache_usage_perc',
   'vllm:prefix_cache_hits',
   'vllm:prefix_cache_queries',
-  'vllm:gpu_prefix_cache_hits', // legacy alias (used in pre-fix code paths)
+  'vllm:gpu_prefix_cache_hits',
   'vllm:gpu_prefix_cache_queries',
+  'vllm:prompt_tokens',
+  // SGLang
+  'sglang:token_usage',
+  'sglang:cached_tokens',
+  'sglang:prompt_tokens',
 ]);
 
 /**
