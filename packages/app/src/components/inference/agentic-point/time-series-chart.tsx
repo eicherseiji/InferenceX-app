@@ -485,16 +485,42 @@ export function StackedAreaChart({
   }, [sourceSeries]);
 
   const colors: Record<string, string> = {
+    // vLLM source names
     local_compute: '#f97316',
     local_cache_hit: '#3b82f6',
     external_kv_transfer: '#22c55e',
     miss: '#f97316',
+    // SGLang source names (set by compute-chart-series for sglang rows)
+    'cache hit (HBM)': '#3b82f6',
+    'cache hit (CPU offload)': '#22c55e',
+    'cache hit': '#3b82f6',
+    'compute (miss)': '#f97316',
   };
   const labelFor: Record<string, string> = {
     local_compute: 'Prefill',
     local_cache_hit: 'HBM Cache Hit',
     external_kv_transfer: 'Offload Cache Hit',
     miss: 'Miss',
+  };
+  // Fallback palette for any source name not in `colors` so we never
+  // emit two layers in the same shade. Cycles by insertion order.
+  const fallbackPalette = [
+    '#3b82f6',
+    '#f97316',
+    '#22c55e',
+    '#a855f7',
+    '#ef4444',
+    '#06b6d4',
+    '#f59e0b',
+    '#ec4899',
+  ];
+  let fallbackIdx = 0;
+  const colorFor = (name: string): string => {
+    if (colors[name]) return colors[name]!;
+    const c = fallbackPalette[fallbackIdx % fallbackPalette.length]!;
+    fallbackIdx++;
+    colors[name] = c; // memoize so the SAME unknown name always gets the same color
+    return c;
   };
 
   if (!computed) {
@@ -522,7 +548,7 @@ export function StackedAreaChart({
       .toReversed()
       .map(([x, y]) => `L${x.toFixed(2)},${y.toFixed(2)}`)
       .join(' ')} Z`;
-    const color = colors[name] ?? '#6b7280';
+    const color = colorFor(name);
     for (let i = 0; i < tValues.length; i++) lower[i] = upper[i]!;
     return { name, color, d };
   });
@@ -540,7 +566,7 @@ export function StackedAreaChart({
       }
     }
     const items: HoverItem[] = stackOrder.map((name) => ({
-      color: colors[name] ?? '#6b7280',
+      color: colorFor(name),
       label: labelFor[name] ?? name,
       value: `${((shares[name]?.[idx] ?? 0) * 100).toFixed(1)}%`,
     }));

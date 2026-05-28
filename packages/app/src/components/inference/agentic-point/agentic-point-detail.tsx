@@ -236,16 +236,30 @@ export function AgenticPointDetail({ id }: Props) {
             render={(expanded) => {
               const size = expanded ? CHART_SIZES.expanded : CHART_SIZES.inline;
               if (!metrics) return <Skeleton />;
+              // For SGLang hicache rows we have both GPU (HBM) util and
+              // host (CPU offload pool) util — overlay them as two lines.
+              const hasHost = metrics.hostKvCacheUsage.length > 0;
               return (
                 <TimeSeriesChart
                   series={[
                     {
-                      name: 'GPU KV cache (avg n=50)',
+                      name: hasHost ? 'GPU HBM (avg n=50)' : 'GPU KV cache (avg n=50)',
                       data: rollingAverage(metrics.kvCacheUsage, 50),
                       rawData: metrics.kvCacheUsage,
                       color: '#3b82f6',
                       strokeWidth: 2,
                     },
+                    ...(hasHost
+                      ? [
+                          {
+                            name: 'CPU offload pool (avg n=50)',
+                            data: rollingAverage(metrics.hostKvCacheUsage, 50),
+                            rawData: metrics.hostKvCacheUsage,
+                            color: '#f97316',
+                            strokeWidth: 2,
+                          },
+                        ]
+                      : []),
                   ]}
                   durationS={metrics.durationS}
                   yMax={1}

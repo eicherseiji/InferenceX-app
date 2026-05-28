@@ -73,6 +73,8 @@ export interface TraceServerMetrics {
   decodeTps: TimeSeriesPoint[];
   /** Tokens served from prefix cache per scrape (vllm:prefix_cache_hits rate). */
   prefixCacheHitsTps: TimeSeriesPoint[];
+  /** Host (CPU offload) KV cache utilization, 0..1. SGLang hicache only. */
+  hostKvCacheUsage: TimeSeriesPoint[];
 }
 
 interface RawMetaRow extends PointMeta {
@@ -118,6 +120,7 @@ function merge(meta: PointMeta, series: ChartSeries): TraceServerMetrics {
     decodeTps: series.decodeTps,
     // v2 chart_series rows pre-backfill don't have this field — default to []
     prefixCacheHitsTps: series.prefixCacheHitsTps ?? [],
+    hostKvCacheUsage: series.hostKvCacheUsage ?? [],
   };
 }
 

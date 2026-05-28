@@ -40,8 +40,12 @@ import { streamObject } from 'stream-json/streamers/stream-object.js';
  * breakdown from sglang:cached_tokens — current runs always have one
  * cache_source ("device" / HBM) but hicache (CPU offload) runs would
  * split into "device" + "host" automatically once ingested.
+ *
+ * v7: extract sglang:hicache_host_{used,total}_tokens into a new
+ * hostKvCacheUsage series so the KV cache utilization chart can plot
+ * the CPU offload pool's usage alongside the on-GPU HBM line.
  */
-export const CHART_SERIES_VERSION = 6;
+export const CHART_SERIES_VERSION = 7;
 
 export interface TimeSeriesPoint {
   /** Seconds from benchmark start. */
@@ -79,6 +83,12 @@ export interface ChartSeries {
    * saved vs the raw queries that came in.
    */
   prefixCacheHitsTps: TimeSeriesPoint[];
+  /**
+   * Host (CPU offload) KV cache utilization, 0..1. Only populated for
+   * SGLang hicache runs (derived as hicache_host_used / hicache_host_total).
+   * Frontend overlays this on the KV cache util chart as a second line.
+   */
+  hostKvCacheUsage: TimeSeriesPoint[];
 }
 
 // ── Raw blob shapes (subset we read) ────────────────────────────────────
@@ -125,6 +135,8 @@ const CHART_METRIC_KEYS = new Set([
   'sglang:num_running_reqs',
   'sglang:num_queue_reqs',
   'sglang:realtime_tokens',
+  'sglang:hicache_host_used_tokens',
+  'sglang:hicache_host_total_tokens',
 ]);
 
 /**
@@ -312,6 +324,27 @@ function buildSeriesFromMetrics(metrics: MetricsMap): ChartSeries {
   // "cumulative unique input tokens served" = cumsum(prefillTps) − cumsum(hits).
   const prefixCacheHitsTps = counterRate('vllm:prefix_cache_hits', 'sglang:cached_tokens');
 
+  // SGLang hicache: host-pool KV cache utilization as used/total per
+  // timeslice. Both metrics are gauges in absolute tokens. Total stays
+  // constant (it's the pool size), used fluctuates.
+  const hostUsedByT = aggregateByStart(
+    metrics['sglang:hicache_host_used_tokens']?.series,
+    'avg',
+    'sum',
+  );
+  const hostTotalByT = aggregateByStart(
+    metrics['sglang:hicache_host_total_tokens']?.series,
+    'avg',
+    'sum',
+  );
+  const hostKvCacheUsage: TimeSeriesPoint[] = [];
+  for (const [t, used] of [...hostUsedByT.entries()].toSorted((a, b) => a[0] - b[0])) {
+    const total = hostTotalByT.get(t);
+    if (total !== undefined && total > 0) {
+      hostKvCacheUsage.push({ t: tOf(t), value: used / total });
+    }
+  }
+
   // Per-source prompt tokens — sum across engines per source label.
   //   vllm: vllm:prompt_tokens_by_source has one series per source label
   //         (local_cache_hit, external_cache_hit, miss, ...). Use the
@@ -407,5 +440,6 @@ function buildSeriesFromMetrics(metrics: MetricsMap): ChartSeries {
     prefillTps,
     decodeTps,
     prefixCacheHitsTps,
+    hostKvCacheUsage,
   };
 }
