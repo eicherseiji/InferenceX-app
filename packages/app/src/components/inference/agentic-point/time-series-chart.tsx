@@ -464,15 +464,36 @@ export function StackedAreaChart({
   const computed = useMemo(() => {
     const entries = Object.entries(sourceSeries).filter(([, v]) => v.length > 0);
     if (entries.length === 0) return null;
-    const tValues = entries[0]![1].map((p) => p.t);
+
+    // Different sources can land on different scrape timestamps
+    // (SGLang's hits/misses fire on alternating ticks), so we MUST
+    // align across all sources before computing shares — otherwise the
+    // share calculation indexes into each source's own time axis and
+    // mixes values from different moments.
+    //
+    // Approach: union all timestamps across sources, then for each
+    // unique timestamp carry forward the cumulative sum for every
+    // source (a source that didn't report at time t holds its previous
+    // cumulative value rather than dropping to 0).
+    const tValues = [...new Set(entries.flatMap(([, arr]) => arr.map((p) => p.t)))].toSorted(
+      (a, b) => a - b,
+    );
+
+    // For each source, walk its (sorted) array and produce a parallel
+    // cumulative-sum array indexed against `tValues` via carry-forward.
     const cum: Record<string, number[]> = {};
     for (const [name, arr] of entries) {
+      const valByT = new Map(arr.map((p) => [p.t, p.value]));
+      const out: number[] = Array.from({ length: tValues.length });
       let acc = 0;
-      cum[name] = arr.map((p) => {
-        acc += p.value;
-        return acc;
-      });
+      for (let i = 0; i < tValues.length; i++) {
+        const v = valByT.get(tValues[i]!);
+        if (v !== undefined) acc += v;
+        out[i] = acc;
+      }
+      cum[name] = out;
     }
+
     const shares: Record<string, number[]> = {};
     for (const name of Object.keys(cum)) shares[name] = [];
     for (let i = 0; i < tValues.length; i++) {
