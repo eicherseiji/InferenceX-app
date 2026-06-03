@@ -106,21 +106,24 @@ export async function insertTraceReplay(
   // for GPU. We always recompute to keep the derivation consistent with
   // what the detail-page charts plot — overwriting any pre-existing value.
   //
-  // For hicache (CPU offload) rows the chart_series.promptTokensBySource
-  // breakdown has separate "cache hit (HBM)" + "cache hit (CPU offload)"
-  // sources, letting us split GPU vs CPU hit rate. Other rows just have
-  // a single cache-hit source (either "cache hit (HBM)" / "cache hit"
-  // for sglang, or no breakdown for vllm — falls back to prefixCacheHitsTps
-  // sum which equals the single cache source's total).
+  // Source label naming differs by framework / cache topology:
+  //   SGLang hicache: 'cache hit (HBM)' + 'cache hit (CPU offload)'
+  //   SGLang older:   'cache hit'      (no tier breakdown)
+  //   vLLM LMCache:   'local_cache_hit' + 'external_kv_transfer'  (+ 'local_compute' for miss)
+  //   vLLM single:    falls back to prefixCacheHitsTps total (= local cache only)
   if (chartSeries && chartSeries.prefillTps.length > 0) {
     const sumPrompts = chartSeries.prefillTps.reduce((s, p) => s + p.value, 0);
     if (sumPrompts > 0) {
       const sumOf = (name: string): number =>
         (chartSeries.promptTokensBySource[name] ?? []).reduce((s, p) => s + p.value, 0);
-      const cpuHits = sumOf('cache hit (CPU offload)');
-      const hbmFromBreakdown = sumOf('cache hit (HBM)') + sumOf('cache hit');
-      // If the source breakdown has a HBM entry, use it (covers SGLang).
-      // Otherwise fall back to total prefixCacheHitsTps sum (vLLM path).
+      // CPU-offload hits: SGLang hicache + vLLM LMCache external transfer.
+      const cpuHits = sumOf('cache hit (CPU offload)') + sumOf('external_kv_transfer');
+      // GPU/HBM hits from source breakdown, summed across known aliases.
+      const hbmFromBreakdown =
+        sumOf('cache hit (HBM)') + sumOf('cache hit') + sumOf('local_cache_hit');
+      // If the source breakdown has any GPU entry, use it. Otherwise fall back
+      // to total prefixCacheHitsTps sum (single-source vLLM path with no
+      // by_source metric — equals the lone cache counter's lifetime).
       const gpuHits =
         hbmFromBreakdown > 0
           ? hbmFromBreakdown
