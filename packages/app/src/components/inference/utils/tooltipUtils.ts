@@ -20,12 +20,13 @@ export interface TooltipConfig {
   /** URL to the GitHub Actions workflow run */
   runUrl?: string;
   /**
-   * Per-request ISL/OSL arrays for agentic points, sourced from the stored
-   * aiperf `profile_export.jsonl`. Used to detect whether the point has any
-   * trace data (so the "View charts" button can appear); the actual
-   * distributions are rendered on the detail page, not inline.
+   * Whether this agentic point has a stored trace_replay blob. Controls
+   * visibility of the "View charts" button — the actual distributions are
+   * rendered on the detail page, not inline, so all the tooltip needs is a
+   * presence boolean (sourced from the bulk `/api/v1/trace-availability`
+   * call so we don't ship megabytes of profile JSONL just for this check).
    */
-  traceHistogram?: { isl: number[]; osl: number[] } | undefined;
+  hasTrace?: boolean;
 }
 
 export interface OverlayTooltipConfig extends TooltipConfig {
@@ -221,7 +222,7 @@ export const generateTooltipContent = (config: TooltipConfig): string => {
     selectedYAxisMetric,
     hardwareConfig,
     runUrl,
-    traceHistogram,
+    hasTrace,
   } = config;
 
   return `
@@ -271,7 +272,7 @@ export const generateTooltipContent = (config: TooltipConfig): string => {
       </div>
       ${generateAgenticHTML(d)}
       ${runLinkHTML(runUrl)}
-      ${viewChartsButtonHTML(isPinned, Boolean(traceHistogram))}
+      ${viewChartsButtonHTML(isPinned, Boolean(hasTrace))}
       ${
         isPinned
           ? `<button data-action="track-over-time" style="

@@ -6,7 +6,7 @@ import React, { useCallback, useEffect, useMemo, useRef } from 'react';
 
 import { GRADIENT_NUDGE_EVENT } from '@/lib/nudges/registry';
 import { useInference } from '@/components/inference/InferenceContext';
-import { useTraceHistograms } from '@/hooks/api/use-trace-histograms';
+import { useTraceAvailability } from '@/hooks/api/use-trace-availability';
 import { useRouter } from 'next/navigation';
 import ChartLegend from '@/components/ui/chart-legend';
 import { useUnofficialRun } from '@/components/unofficial-run-provider';
@@ -497,8 +497,11 @@ const ScatterGraph = React.memo(
     // All official points for rendering (unfiltered — visibility via opacity)
     const pointsData = useMemo(() => Object.values(groupedData).flat(), [groupedData]);
 
-    // Trace-replay histograms (ISL / OSL distributions) for agentic points.
-    // Pre-fetch the whole visible set so tooltip render stays synchronous.
+    // Bulk presence lookup for agentic points: which ids have a stored
+    // trace_replay blob → controls the "View charts" button in the pinned
+    // tooltip. We deliberately don't fetch the histograms themselves here;
+    // a 95-point dsv4-b300 dashboard would pull GB of profile blobs through
+    // Neon's HTTP API and trip its 64 MB per-response cap.
     const agenticIds = useMemo(() => {
       const ids: number[] = [];
       for (const p of pointsData) {
@@ -506,7 +509,7 @@ const ScatterGraph = React.memo(
       }
       return ids;
     }, [pointsData]);
-    const { data: traceHistograms } = useTraceHistograms(agenticIds);
+    const { data: traceAvailability } = useTraceAvailability(agenticIds);
     const router = useRouter();
 
     // Gradient label data
@@ -774,8 +777,7 @@ const ScatterGraph = React.memo(
             hardwareConfig,
             isTracked: trackedConfigIdsRef.current.has(buildPointConfigId(d)),
             runUrl: d.run_url ? updateRepoUrl(d.run_url) : undefined,
-            traceHistogram:
-              typeof d.id === 'number' ? (traceHistograms?.[d.id] ?? undefined) : undefined,
+            hasTrace: typeof d.id === 'number' ? traceAvailability?.[d.id] === true : false,
           }),
         getRulerX: (d: InferenceData, xScale: any) => (xScale as ContinuousScale)(d.x),
         getRulerY: (d: InferenceData, yScale: any) => (yScale as ContinuousScale)(d.y),
@@ -842,10 +844,11 @@ const ScatterGraph = React.memo(
         removeTrackedConfig,
         chartDefinition.chartType,
         selectedPrecisions,
-        // Tooltip content closure reads traceHistograms to decide whether to
-        // show the "View charts" button — rebuild config when the histogram
-        // fetch resolves so the button appears for points that have data.
-        traceHistograms,
+        // Tooltip content closure reads traceAvailability to decide whether
+        // to render the "View charts" button — rebuild config when the
+        // presence fetch resolves so the button appears for points that
+        // have a trace_replay blob.
+        traceAvailability,
         router,
       ],
     );
