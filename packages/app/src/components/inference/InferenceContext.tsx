@@ -285,6 +285,7 @@ export function InferenceProvider({
     selectedPercentile,
     compareGpuPair ?? null,
     benchmarkRunId,
+    selectedXAxisMode,
   );
 
   // For GPU comparison date picker — use shared availability data from global filters
