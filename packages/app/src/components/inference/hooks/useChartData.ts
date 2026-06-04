@@ -444,20 +444,17 @@ export function useChartData(
 
         filteredData = filterDataByCostLimit(filteredData, chartDefinition, selectedYAxisMetric);
 
-        // When the user is NOT viewing the e2e latency chart, restrict the
-        // displayed points to those that sit on the (e2e_latency, y) Pareto
-        // frontier — i.e. "this is the e2e chart, we're just plotting the
-        // ttft value." Prevents benchmark-hacking where a config tops one
-        // axis (TTFT, interactivity, prefill-tps) while quietly tanking
-        // end-to-end latency.
-        if (selectedXAxisMode !== 'e2e') {
-          const paretoIds = e2eParetoIds(filteredData, selectedYAxisMetric, selectedPercentile);
-          if (paretoIds) {
-            filteredData = filteredData.filter(
-              (d) => typeof d.id === 'number' && paretoIds.has(d.id),
-            );
-          }
-        }
+        // When the user is NOT viewing the e2e latency chart, mark each
+        // point with whether it sits on the (e2e_latency, y) Pareto
+        // frontier for its (hwKey, precision, date) group. The chart
+        // still renders every point as scatter — only e2e-Pareto winners
+        // feed the roofline (ScatterGraph honors the flag). Prevents
+        // benchmark-hacking the TTFT / interactivity line by tanking
+        // decode (or vice versa) without hiding non-optimal configs.
+        const e2eParetoSet =
+          selectedXAxisMode === 'e2e'
+            ? null
+            : e2eParetoIds(filteredData, selectedYAxisMetric, selectedPercentile);
 
         // Filter to points that have the selected metric, then remap x/y
         const hasMetric = filteredData.some((d) => metricKey in d);
@@ -470,11 +467,16 @@ export function useChartData(
                 const yValue = (d[metricKey] as { y: number })?.y ?? d.y;
                 const roof = (d[metricKey] as { roof: boolean })?.roof ?? false;
                 const xValue = (d as any)[xAxisField] ?? d.x;
+                const isOnE2eFrontier =
+                  e2eParetoSet === null
+                    ? undefined
+                    : typeof d.id === 'number' && e2eParetoSet.has(d.id);
                 return {
                   ...d,
                   x: xValue,
                   y: yValue,
                   roof,
+                  isOnE2eFrontier,
                 };
               })
               // When TTFT is on the x-axis, apply the latency limit to filter
