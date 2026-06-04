@@ -87,6 +87,25 @@ const CHART_SIZES = {
   expanded: { width: 1300, height: 520 },
 };
 
+// Per-DP-rank color palette for DEP runs (one distinct color per rank in
+// the KV cache utilization overlay). Mirrors the request-timeline row
+// palette so the same DP index reads as the same color across both views.
+// Wraps mod-N if more than 12 ranks ever land.
+const DP_RANK_PALETTE = [
+  '#3b82f6',
+  '#ef4444',
+  '#10b981',
+  '#f59e0b',
+  '#a855f7',
+  '#06b6d4',
+  '#f97316',
+  '#84cc16',
+  '#ec4899',
+  '#14b8a6',
+  '#8b5cf6',
+  '#eab308',
+];
+
 type DetailView = 'point' | 'timeline' | 'aggregates';
 const VIEW_OPTIONS: SegmentedToggleOption<DetailView>[] = [
   { value: 'point', label: 'Per-point', testId: 'detail-view-point' },
@@ -239,28 +258,56 @@ export function AgenticPointDetail({ id }: Props) {
               // For SGLang hicache rows we have both GPU (HBM) util and
               // host (CPU offload pool) util — overlay them as two lines.
               const hasHost = metrics.hostKvCacheUsage.length > 0;
+              // DEP runs report one series per engine. When there's more
+              // than one, draw one line per rank in distinct colors so
+              // load skew is visible at a glance; cluster-average sits on
+              // top in white so it stands out.
+              const perEngine = metrics.kvCacheUsageByEngine ?? [];
+              const hasPerEngine = perEngine.length > 1;
+              // Render order matters: per-engine first → average drawn on top.
+              const series = [
+                ...(hasPerEngine
+                  ? perEngine.map((e, i) => ({
+                      name: `DP ${e.engineLabel}`,
+                      data: rollingAverage(e.points, 50),
+                      color: DP_RANK_PALETTE[i % DP_RANK_PALETTE.length]!,
+                      // Thin + translucent so the Avg line on top reads as
+                      // the headline number, not just one more series.
+                      strokeWidth: 1,
+                      strokeOpacity: 0.5,
+                    }))
+                  : []),
+                {
+                  name: hasHost
+                    ? 'GPU HBM (avg n=50)'
+                    : hasPerEngine
+                      ? 'Avg'
+                      : 'GPU KV cache (avg n=50)',
+                  data: rollingAverage(metrics.kvCacheUsage, 50),
+                  // Skip raw scatter when per-engine overlay is on — the
+                  // DP-rank lines already convey the spread, dots would be noise.
+                  rawData: hasPerEngine ? undefined : metrics.kvCacheUsage,
+                  // Bold red Avg sits on top of the translucent per-DP lines.
+                  // DP 1 in the palette is #ef4444 (lighter red); the darker
+                  // #dc2626 here plus the heavier stroke keeps it distinct.
+                  color: hasPerEngine ? '#dc2626' : '#3b82f6',
+                  strokeWidth: hasPerEngine ? 3.5 : 2,
+                },
+                ...(hasHost
+                  ? [
+                      {
+                        name: 'CPU offload pool (avg n=50)',
+                        data: rollingAverage(metrics.hostKvCacheUsage, 50),
+                        rawData: metrics.hostKvCacheUsage,
+                        color: '#f97316',
+                        strokeWidth: 2,
+                      },
+                    ]
+                  : []),
+              ];
               return (
                 <TimeSeriesChart
-                  series={[
-                    {
-                      name: hasHost ? 'GPU HBM (avg n=50)' : 'GPU KV cache (avg n=50)',
-                      data: rollingAverage(metrics.kvCacheUsage, 50),
-                      rawData: metrics.kvCacheUsage,
-                      color: '#3b82f6',
-                      strokeWidth: 2,
-                    },
-                    ...(hasHost
-                      ? [
-                          {
-                            name: 'CPU offload pool (avg n=50)',
-                            data: rollingAverage(metrics.hostKvCacheUsage, 50),
-                            rawData: metrics.hostKvCacheUsage,
-                            color: '#f97316',
-                            strokeWidth: 2,
-                          },
-                        ]
-                      : []),
-                  ]}
+                  series={series}
                   durationS={metrics.durationS}
                   yMax={1}
                   yFmt={(v) => `${(v * 100).toFixed(0)}%`}

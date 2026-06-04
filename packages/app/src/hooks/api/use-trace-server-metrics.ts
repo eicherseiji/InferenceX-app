@@ -46,6 +46,11 @@ export interface TraceServerMetrics {
   prefixCacheHitsTps: TimeSeriesPoint[];
   /** Host (CPU offload) KV cache utilization, 0..1. SGLang hicache only. */
   hostKvCacheUsage: TimeSeriesPoint[];
+  /**
+   * Per-DP-rank KV cache utilization. Empty for single-engine deployments —
+   * the cluster-average `kvCacheUsage` line covers that case alone.
+   */
+  kvCacheUsageByEngine: { engineLabel: string; points: TimeSeriesPoint[] }[];
 }
 
 async function fetchTraceServerMetrics(

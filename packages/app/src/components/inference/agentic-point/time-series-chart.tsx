@@ -15,6 +15,11 @@ interface Series {
   color: string;
   /** Override default stroke width (1.8). Use higher values for emphasis lines. */
   strokeWidth?: number;
+  /** Stroke opacity (0..1). Use < 1 for background/underlay lines. */
+  strokeOpacity?: number;
+  /** Hide from the hover legend (e.g. per-engine underlay lines that
+   *  would clutter the tooltip). The path still renders. */
+  hideFromHover?: boolean;
 }
 
 interface TimeSeriesChartProps {
@@ -287,6 +292,7 @@ export function TimeSeriesChart({
     const t = fraction * xMax;
     const items: HoverItem[] = [];
     for (const s of series) {
+      if (s.hideFromHover) continue;
       const v = interpAt(s.data, t);
       if (v === null || !Number.isFinite(v)) continue;
       items.push({ color: s.color, label: s.name, value: yFmt(v) });
@@ -363,6 +369,7 @@ export function TimeSeriesChart({
             fill="none"
             stroke={s.color}
             strokeWidth={s.strokeWidth ?? 1.8}
+            strokeOpacity={s.strokeOpacity ?? 1}
           />
         );
       })}
@@ -418,11 +425,13 @@ export function TimeSeriesChart({
         </text>
       )}
 
-      {/* Legend */}
+      {/* Legend — skip series flagged hideFromHover so per-engine
+          underlays don't clutter the chip row. */}
       {(() => {
+        const visible = series.filter((s) => !s.hideFromHover);
         const chipY = H - 8;
-        const chipW = innerW / Math.max(1, series.length);
-        return series.map((s, i) => {
+        const chipW = innerW / Math.max(1, visible.length);
+        return visible.map((s, i) => {
           const x = PAD.left + i * chipW;
           return (
             <g key={`leg${i}`}>
