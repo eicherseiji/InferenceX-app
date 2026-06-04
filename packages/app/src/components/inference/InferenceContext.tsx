@@ -242,25 +242,42 @@ export function InferenceProvider({
   const modelPrefixesEarly = Object.entries(MODEL_PREFIX_MAPPING)
     .filter(([, model]) => model === selectedModel)
     .map(([prefix]) => prefix);
-  const runIdsWithModelChangelog: string[] = [];
+  // Map each FULL config_key (model-precision-hardware-framework) a run's
+  // changelog claims to the set of runs claiming it. Single-run scoping should
+  // only kick in when two runs contest the SAME full key — e.g. a same-day
+  // re-run of one hardware — because then a DISTINCT ON merge could mix them
+  // and the user needs to pick which run wins. Runs covering DIFFERENT hardware
+  // of the same model (e.g. a B300 run and a B200 run on the same date) are
+  // complementary: both must render via carry-forward. Matching on model+
+  // precision alone (the old behavior) wrongly treated those as alternatives
+  // and scoped the chart to one run, hiding the other GPU's curve.
+  const runsByConfigKey = new Map<string, Set<string>>();
   if (availableRuns) {
     for (const [runId, runInfo] of Object.entries(availableRuns)) {
       if (!runInfo.changelog) continue;
-      const matches = runInfo.changelog.entries.some((entry) =>
-        entry.config_keys.some((key) => {
+      for (const entry of runInfo.changelog.entries) {
+        for (const key of entry.config_keys) {
           const parts = key.split('-');
-          return modelPrefixesEarly.includes(parts[0]!) && effectivePrecisions.includes(parts[1]!);
-        }),
-      );
-      if (matches) runIdsWithModelChangelog.push(runId);
+          if (modelPrefixesEarly.includes(parts[0]!) && effectivePrecisions.includes(parts[1]!)) {
+            let runs = runsByConfigKey.get(key);
+            if (!runs) {
+              runs = new Set<string>();
+              runsByConfigKey.set(key, runs);
+            }
+            runs.add(runId);
+          }
+        }
+      }
     }
   }
+  // A run is "contested" only if some full config_key it claims is also claimed
+  // by another run. Only then does picking a run disambiguate anything.
+  const contestedRunIds = new Set<string>();
+  for (const runs of runsByConfigKey.values()) {
+    if (runs.size > 1) for (const r of runs) contestedRunIds.add(r);
+  }
   const benchmarkRunId =
-    selectedRunId &&
-    runIdsWithModelChangelog.length > 1 &&
-    runIdsWithModelChangelog.includes(selectedRunId)
-      ? String(selectedRunId)
-      : undefined;
+    selectedRunId && contestedRunIds.has(String(selectedRunId)) ? String(selectedRunId) : undefined;
 
   const {
     graphs,
