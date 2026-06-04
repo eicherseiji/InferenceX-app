@@ -444,22 +444,30 @@ export function useChartData(
 
         filteredData = filterDataByCostLimit(filteredData, chartDefinition, selectedYAxisMetric);
 
-        // When the user is NOT viewing the e2e latency chart, mark each
-        // point with whether it sits on the (e2e_latency, y) Pareto
-        // frontier for its (hwKey, precision, date) group. The chart
-        // still renders every point as scatter — only e2e-Pareto winners
-        // feed the roofline (ScatterGraph honors the flag). Prevents
-        // benchmark-hacking the TTFT / interactivity line by tanking
-        // decode (or vice versa) without hiding non-optimal configs.
+        // For AGENTIC workloads only: when the user is NOT viewing the
+        // e2e latency chart, mark each point with whether it sits on the
+        // (e2e_latency, y) Pareto frontier for its (hwKey, precision,
+        // date) group. The chart still renders every point as scatter —
+        // only e2e-Pareto winners feed the roofline (ScatterGraph honors
+        // the flag). Prevents benchmark-hacking the TTFT / interactivity
+        // line by tanking decode (or vice versa) without hiding the
+        // non-optimal configs from view.
+        //
+        // Fixed-seq workloads keep the existing per-axis Pareto since
+        // there's no separate "session-time" notion of total latency —
+        // their e2e IS the request latency, so a TTFT hack there reads
+        // honestly on e2e too. The anti-hack constraint is specifically
+        // about multi-turn agentic where TTFT measures a tiny fraction
+        // of the user-visible session time.
+        const isAgentic = selectedSequence === Sequence.AgenticTraces;
         const e2eParetoSet =
-          selectedXAxisMode === 'e2e'
-            ? null
-            : e2eParetoIds(filteredData, selectedYAxisMetric, selectedPercentile);
+          isAgentic && selectedXAxisMode !== 'e2e'
+            ? e2eParetoIds(filteredData, selectedYAxisMetric, selectedPercentile)
+            : null;
 
         // Filter to points that have the selected metric, then remap x/y
         const hasMetric = filteredData.some((d) => metricKey in d);
         const isTtftX = typeof xAxisField === 'string' && xAxisField.endsWith('_ttft');
-        const isAgentic = selectedSequence === Sequence.AgenticTraces;
         const processedData = hasMetric
           ? filteredData
               .filter((d) => metricKey in d)
