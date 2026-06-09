@@ -365,9 +365,9 @@ export function useChartData(
             selectedPercentile,
           ) as keyof AggDataEntry;
           const pctlWord = selectedPercentile.toUpperCase();
-          xAxisLabel = xAxisLabel.replace(/^(Median|Mean|P75|P90|P95|P99(?:\.9)?)\b/iu, pctlWord);
+          xAxisLabel = xAxisLabel.replace(/^(?:Median|Mean|P75|P90|P95|P99(?:\.9)?)\b/iu, pctlWord);
           chartHeading = chartHeading.replace(
-            /^(vs\.\s+)(?:(Median|Mean|P75|P90|P95|P99(?:\.9)?)\s+)?/iu,
+            /^(?<vsPrefix>vs\.\s+)(?:(?:Median|Mean|P75|P90|P95|P99(?:\.9)?)\s+)?/iu,
             `$1${pctlWord} `,
           );
         }
@@ -474,7 +474,12 @@ export function useChartData(
               .map((d: InferenceData) => {
                 const yValue = (d[metricKey] as { y: number })?.y ?? d.y;
                 const roof = (d[metricKey] as { roof: boolean })?.roof ?? false;
-                const xValue = (d as any)[xAxisField] ?? d.x;
+                // xAxisField is `keyof AggDataEntry`; InferenceData embeds those
+                // fields via `Partial<Omit<AggDataEntry, ...>>`, so a typed
+                // accessor catches a future field rename (silent fallthrough to
+                // d.x would otherwise mask the regression).
+                const xCandidate = (d as Partial<AggDataEntry>)[xAxisField];
+                const xValue = typeof xCandidate === 'number' ? xCandidate : d.x;
                 const isOnE2eFrontier =
                   e2eParetoSet === null
                     ? undefined

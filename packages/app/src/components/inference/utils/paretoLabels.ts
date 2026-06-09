@@ -46,7 +46,7 @@ export const parseLabelComponents = (label: string): string[] => {
   const parts = label.split('+');
   return parts.map((p) => {
     // Strip the leading "NxNNN" multiplier (e.g., "1x" or "3x")
-    const match = p.match(/^\d+x(.+)$/u);
+    const match = p.match(/^\d+x(?<label>.+)$/u);
     return match ? match[1] : p;
   });
 };

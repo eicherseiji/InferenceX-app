@@ -164,7 +164,8 @@ const viewChartsButtonHTML = (isPinned: boolean, hasTraceData: boolean): string 
   ">View charts &rarr;</button>`;
 };
 
-const shortenSha = (image: string) => image.replaceAll(/(sha256:[a-f0-9]{7})[a-f0-9]+/giu, '$1…');
+const shortenSha = (image: string) =>
+  image.replaceAll(/(?<prefix>sha256:[a-f0-9]{7})[a-f0-9]+/giu, '$1…');
 
 const imageTooltipLine = (image: string) =>
   `<div style="color: var(--muted-foreground); font-size: 11px; margin-bottom: 4px;">

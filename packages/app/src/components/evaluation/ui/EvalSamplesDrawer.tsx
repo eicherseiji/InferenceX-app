@@ -338,7 +338,7 @@ interface FilterChipProps {
  */
 function extractRunIdFromUrl(url: string | undefined): string | null {
   if (!url) return null;
-  const m = url.match(/\/actions\/runs\/(\d+)/u);
+  const m = url.match(/\/actions\/runs\/(?<runId>\d+)/u);
   return m ? m[1] : null;
 }
 

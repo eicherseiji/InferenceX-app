@@ -96,7 +96,7 @@ function splitCid(cid: string): {
   if (sep === -1) return { parent: cid, subagentBase: null, stream: null };
   const parent = cid.slice(0, sep);
   const raw = cid.slice(sep + 5);
-  const m = /^(.*):s(\d+)$/.exec(raw);
+  const m = /^(?<base>.*):s(?<stream>\d+)$/.exec(raw);
   if (m) return { parent, subagentBase: m[1]!, stream: Number(m[2]) };
   return { parent, subagentBase: raw, stream: null };
 }
@@ -258,7 +258,7 @@ function buildRows(
 
 /** `subagent_001_bf1c5c16` → `subagent 001 · bf1c` (compact, readable). */
 function formatSubagentLabel(raw: string): string {
-  const m = /^subagent_(\d+)_([0-9a-f]+)$/i.exec(raw);
+  const m = /^subagent_(?<index>\d+)_(?<hash>[0-9a-f]+)$/iu.exec(raw);
   if (!m) return raw;
   return `subagent ${m[1]} · ${m[2]!.slice(0, 4)}`;
 }

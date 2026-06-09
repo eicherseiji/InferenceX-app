@@ -281,7 +281,7 @@ export function UnofficialRunProvider({ children }: { children: ReactNode }) {
       const belongsToDismissed = (rowUrl?: string | null) => {
         if (!rowUrl) return false;
         if (rowUrl === target.url) return true;
-        const m = rowUrl.match(/\/runs\/(\d+)/u);
+        const m = rowUrl.match(/\/runs\/(?<runId>\d+)/u);
         return m !== null && m[1] === runId;
       };
 
