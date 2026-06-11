@@ -19,7 +19,11 @@ import {
   getModelSortIndex,
   hardwareKeyMatchesAnyBase,
 } from '@/lib/constants';
-import { transformBenchmarkRows, withPercentile } from '@/lib/benchmark-transform';
+import {
+  mergeRunScopedRows,
+  transformBenchmarkRows,
+  withPercentile,
+} from '@/lib/benchmark-transform';
 import { Sequence, type Model } from '@/lib/data-mappings';
 import { calculateCostsForGpus, calculatePowerForGpus } from '@/lib/utils';
 import {
@@ -183,19 +187,40 @@ export function useChartData(
   // When the selected date is the latest available, use '' (empty string) to match
   // the initial no-date query key, reusing the eagerly-fetched benchmarks from the
   // materialized view instead of firing a redundant second fetch with identical data.
-  // When a specific run is selected, we always go through the runId branch and the
-  // date is effectively ignored — keep queryDate set so React Query still has a
-  // distinct cache key per date if the user navigates back to "latest".
   const queryDate =
     selectedRunDate && latestAvailableDate && selectedRunDate === latestAvailableDate
       ? ''
       : selectedRunDate;
 
+  // Two queries: the normal latest-per-config view (always), plus the
+  // run-scoped rows when a specific workflow run is selected. The merged
+  // result pins ONLY the configs the selected run produced to that run, and
+  // carries every other config forward from the base rows — selecting one of
+  // two same-day vLLM runs must not hide the day's SGLang curve just because
+  // it lives in a different workflow run. The base query is the default view
+  // query, so it's almost always already in the React Query cache.
   const {
-    data: allRows,
-    isLoading: queryLoading,
-    error: queryError,
-  } = useBenchmarks(selectedModel, queryDate, enabled, selectedRunId);
+    data: baseRows,
+    isLoading: baseLoading,
+    error: baseError,
+  } = useBenchmarks(selectedModel, queryDate, enabled);
+  const {
+    data: runRows,
+    isLoading: runLoading,
+    error: runError,
+  } = useBenchmarks(selectedModel, queryDate, enabled && Boolean(selectedRunId), selectedRunId);
+
+  const allRows = useMemo(() => {
+    if (!selectedRunId) return baseRows;
+    // Wait for the run rows before rendering a scoped view — rendering base
+    // rows first would flash the un-scoped chart, then swap contested points.
+    if (!runRows) return undefined;
+    if (!baseRows) return runRows;
+    return mergeRunScopedRows(runRows, baseRows);
+  }, [selectedRunId, runRows, baseRows]);
+
+  const queryLoading = baseLoading || (Boolean(selectedRunId) && runLoading);
+  const queryError = baseError ?? (selectedRunId ? runError : null);
 
   // GPU comparison: fetch data for each additional comparison date
   const comparisonDates = useMemo(

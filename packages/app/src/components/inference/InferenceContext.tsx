@@ -286,6 +286,10 @@ export function InferenceProvider({
   }
   // A run is "contested" only if some full config_key it claims is also claimed
   // by another run. Only then does picking a run disambiguate anything.
+  // Downstream (useChartData / mergeRunScopedRows) this no longer scopes the
+  // WHOLE chart to the run: only the configs the run actually produced are
+  // pinned to it, and every other config (e.g. another framework's same-day
+  // run) still carries forward from the normal latest-per-config rows.
   const contestedRunIds = new Set<string>();
   for (const runs of runsByConfigKey.values()) {
     if (runs.size > 1) for (const r of runs) contestedRunIds.add(r);
